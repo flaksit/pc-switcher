@@ -24,11 +24,14 @@ Fixtures provided:
 from __future__ import annotations
 
 import asyncio
+import functools
+import json
 import os
+import re
 import subprocess
 import sys
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Generator, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, overload
@@ -40,6 +43,7 @@ from pcswitcher.btrfs_snapshots import delete_all_snapshots
 from pcswitcher.executor import BashLoginRemoteExecutor, RemoteExecutor
 from pcswitcher.install import get_install_with_script_command_line
 from pcswitcher.models import CommandResult
+from pcswitcher.redaction import redact_credentials
 from pcswitcher.version import Release, Version, find_one_version, get_releases, get_this_version
 
 if TYPE_CHECKING:
@@ -150,6 +154,8 @@ def pytest_runtest_logfinish(nodeid: str, location: tuple[str, int | None, str])
     started = _TEST_START_MONOTONIC.pop(nodeid, None)
     elapsed = f"{time.monotonic() - started:.1f}s" if started is not None else "?"
     print(f"\n[it {_clock()}] END   {nodeid} ({elapsed})", file=sys.stderr, flush=True)
+    if os.environ.get(_TIMING_ENV):
+        _flush_timing(nodeid)
 
 
 def pytest_runtest_logreport(report: pytest.TestReport) -> None:
@@ -187,23 +193,90 @@ def _check_integration_env_vars() -> None:  # pyright: ignore[reportUnusedFuncti
 #: to optimise next (#216), not proving anything about the product.
 _TIMING_ENV = "PCSWITCHER_IT_TIMING"
 
+#: Path to write one JSON object per remote operation to, when timing is on. Aggregating a
+#: whole run needs the samples, not the per-test summary the console gets.
+_TIMING_FILE_ENV = "PCSWITCHER_IT_TIMING_FILE"
+
 #: What a `pc-switcher sync` invocation looks like, for splitting the runs from everything a
 #: test does around them.
 _SYNC_COMMAND_MARKER = "pc-switcher sync"
 
+#: Every remote operation of the test in flight: (phase, kind, seconds, target, description).
+#: Module-global rather than fixture state because the patch spans the whole session, and
+#: fixture setup and teardown are exactly the phases a fixture-scoped recorder would miss.
+_timing_samples: list[tuple[str, str, float, str, str]] = []
 
-@pytest.fixture(autouse=True)
-def _report_where_the_time_went(request: pytest.FixtureRequest) -> Iterator[None]:  # pyright: ignore[reportUnusedFunction]
-    """Split each test's command time into the syncs it runs and the work it does around
-    them, and name the slowest individual commands.
+#: Which part of the test protocol is running, for attributing each sample.
+_timing_phase = "setup"
 
-    A sync costs what it costs; everything else is setup, convergence and cleanup, which is
-    the only part a test can give back. Reading that split off a real run is what says which
-    of the two is worth attacking.
+#: A GitHub token, in any of the shapes GitHub issues. The suite injects its API token into
+#: a VM's `~/.profile` with a plain `export`, so the command text carries the secret and the
+#: timing sink would otherwise persist it. `redact_credentials` covers only URL userinfo,
+#: which is a different route into the same file.
+_TOKEN_PATTERN = re.compile(r"gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}")
 
-    Autouse for the whole integration suite, and inert unless `PCSWITCHER_IT_TIMING` is set:
-    more than one module now pays for syncs, and the split is worth having wherever the
-    question is asked.
+
+def _scrub(text: str) -> str:
+    """Strip credentials from a command before it is printed or written to disk."""
+    return _TOKEN_PATTERN.sub("***", redact_credentials(text))
+
+
+def _timing_target(executor: RemoteExecutor) -> str:
+    """Which VM an executor talks to, as its peer address (the aggregator maps it to a name)."""
+    try:
+        peer = executor._conn.get_extra_info("peername")  # pyright: ignore[reportPrivateUsage]  # no public accessor
+    except Exception:
+        return "?"  # a label is never worth failing a test over
+    return str(peer[0]) if isinstance(peer, tuple) and peer else "?"
+
+
+def _describe_command(cmd: object, *_rest: object) -> str:
+    return str(cmd)
+
+
+def _describe_send_file(local: object, remote: object, *_rest: object) -> str:
+    return f"send_file {local} -> {remote}"
+
+
+def _describe_get_file(remote: object, local: object, *_rest: object) -> str:
+    return f"get_file {remote} -> {local}"
+
+
+def _install_command_timing() -> None:
+    """Time every remote operation `RemoteExecutor` offers, for the rest of the session.
+
+    Patched on the base class, so `BashLoginRemoteExecutor` (what the tests hold) and any
+    plain `RemoteExecutor` a fixture builds are both covered. Never uninstalled: the session
+    fixture that installs it lives as long as the process, and the samples are only read.
+    """
+
+    def wrap(name: str, kind: str, describe: Callable[..., str]) -> None:
+        original = getattr(RemoteExecutor, name)  # pyright: ignore[reportAny]  # patched back as-is
+
+        @functools.wraps(original)  # pyright: ignore[reportAny]
+        async def timed(self: RemoteExecutor, *args: object, **kwargs: object) -> object:
+            started = time.monotonic()
+            try:
+                return await original(self, *args, **kwargs)  # pyright: ignore[reportAny]
+            finally:
+                _timing_samples.append(
+                    (_timing_phase, kind, time.monotonic() - started, _timing_target(self), describe(*args))
+                )
+
+        setattr(RemoteExecutor, name, timed)
+
+    wrap("run_command", "command", _describe_command)
+    wrap("start_process", "process", _describe_command)
+    wrap("send_file", "send_file", _describe_send_file)
+    wrap("get_file", "get_file", _describe_get_file)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _record_where_the_time_went() -> Iterator[None]:  # pyright: ignore[reportUnusedFunction]
+    """Install the timing patch for the session, and name the JSONL sink once at the end.
+
+    Inert unless `PCSWITCHER_IT_TIMING` is set: it wraps every command the suite issues, and
+    its only purpose is deciding what to optimise next (#216).
 
     Command time, not wall clock: these tests run independent commands concurrently, so two
     that overlap are each counted whole. What the totals rank is where the work is, which is
@@ -213,32 +286,80 @@ def _report_where_the_time_went(request: pytest.FixtureRequest) -> Iterator[None
         yield
         return
 
-    original = BashLoginRemoteExecutor.run_command
-    samples: list[tuple[float, str]] = []
+    _install_command_timing()
+    yield
+    sink = os.environ.get(_TIMING_FILE_ENV)
+    if sink:
+        print(f"\n[timing] samples written to {sink}", file=sys.stderr, flush=True)
 
-    async def timed(self: BashLoginRemoteExecutor, command: str, *args: object, **kwargs: object) -> CommandResult:
-        started = time.monotonic()
-        try:
-            return await original(self, command, *args, **kwargs)  # pyright: ignore[reportCallIssue, reportArgumentType]
-        finally:
-            samples.append((time.monotonic() - started, command))
 
-    BashLoginRemoteExecutor.run_command = timed  # pyright: ignore[reportAttributeAccessIssue]
-    try:
-        yield
-    finally:
-        BashLoginRemoteExecutor.run_command = original  # pyright: ignore[reportAttributeAccessIssue]
-        syncs = [sample for sample in samples if _SYNC_COMMAND_MARKER in sample[1]]
-        around = [sample for sample in samples if _SYNC_COMMAND_MARKER not in sample[1]]
-        print(
-            f"\n[timing] {request.node.name}: "
-            f"{sum(d for d, _ in syncs):.1f}s in {len(syncs)} sync(s), "
-            f"{sum(d for d, _ in around):.1f}s in {len(around)} other command(s)",
-            file=sys.stderr,
-            flush=True,
-        )
-        for duration, command in sorted(around, reverse=True)[:5]:
-            print(f"[timing]     {duration:6.1f}s  {' '.join(command.split())[:110]}", file=sys.stderr, flush=True)
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_setup(item: pytest.Item) -> Generator[None]:
+    """Attribute what fixtures do to `setup` -- it is where the shared VM state is built."""
+    _ = item
+    global _timing_phase  # noqa: PLW0603 - one flag, written by the hooks that own the phase
+    _timing_phase = "setup"
+    return (yield)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_call(item: pytest.Item) -> Generator[None]:
+    """Attribute the test body itself to `call`."""
+    _ = item
+    global _timing_phase  # noqa: PLW0603 - see pytest_runtest_setup
+    _timing_phase = "call"
+    return (yield)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_teardown(item: pytest.Item) -> Generator[None]:
+    """Attribute fixture cleanup to `teardown` -- the part a test can most often give back."""
+    _ = item
+    global _timing_phase  # noqa: PLW0603 - see pytest_runtest_setup
+    _timing_phase = "teardown"
+    return (yield)
+
+
+def _flush_timing(nodeid: str) -> None:
+    """Report the finished test's split, then drain its samples to the JSONL sink.
+
+    Per test rather than per session: a run killed by the CI step timeout still leaves every
+    sample it had already taken.
+    """
+    samples = list(_timing_samples)
+    _timing_samples.clear()
+
+    syncs = [sample for sample in samples if _SYNC_COMMAND_MARKER in sample[4]]
+    around = [sample for sample in samples if _SYNC_COMMAND_MARKER not in sample[4]]
+    print(
+        f"\n[timing] {nodeid}: "
+        f"{sum(sample[2] for sample in syncs):.1f}s in {len(syncs)} sync(s), "
+        f"{sum(sample[2] for sample in around):.1f}s in {len(around)} other operation(s)",
+        file=sys.stderr,
+        flush=True,
+    )
+    for _phase, _kind, duration, _target, description in sorted(around, key=lambda s: -s[2])[:5]:
+        summary = _scrub(" ".join(description.split()))[:110]
+        print(f"[timing]     {duration:6.1f}s  {summary}", file=sys.stderr, flush=True)
+
+    sink = os.environ.get(_TIMING_FILE_ENV)
+    if not sink:
+        return
+    with Path(sink).open("a", encoding="utf-8") as stream:
+        for phase, kind, duration, target, description in samples:
+            stream.write(
+                json.dumps(
+                    {
+                        "nodeid": nodeid,
+                        "phase": phase,
+                        "kind": kind,
+                        "seconds": round(duration, 3),
+                        "target": target,
+                        "command": _scrub(" ".join(description.split())),
+                    }
+                )
+                + "\n"
+            )
 
 
 @pytest.fixture(scope="module")

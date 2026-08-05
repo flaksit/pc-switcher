@@ -379,6 +379,16 @@ uv run pytest tests/unit/orchestrator/test_config_system.py -k test_load
 
 `-v` is already in `addopts`, so `--verbose` is redundant. There is no coverage plugin installed; `--cov` fails.
 
+### Profiling an integration run
+
+`PCSWITCHER_IT_TIMING=1` times every remote operation the suite issues and prints, per test, how much went into `pc-switcher sync` runs versus everything around them, plus that test's five slowest non-sync commands. Add `PCSWITCHER_IT_TIMING_FILE=<path>` to also append one JSON object per operation (test, phase, kind, seconds, target, command — credentials scrubbed), which is what aggregating a whole run needs.
+
+```bash
+PCSWITCHER_IT_TIMING=1 PCSWITCHER_IT_TIMING_FILE=/tmp/timing.jsonl ./tests/run-integration-tests.sh
+```
+
+Command time, not wall clock: concurrent operations are each counted whole, so the totals rank where the work is rather than summing to the run's duration.
+
 ## AI Agent Checklist
 
 When writing tests:
