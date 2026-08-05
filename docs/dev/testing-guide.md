@@ -387,7 +387,7 @@ uv run pytest tests/unit/orchestrator/test_config_system.py -k test_load
 PCSWITCHER_IT_TIMING=1 PCSWITCHER_IT_TIMING_FILE=/tmp/timing.jsonl ./tests/run-integration-tests.sh
 ```
 
-Command time, not wall clock: concurrent operations are each counted whole, so the totals rank where the work is rather than summing to the run's duration.
+Command time, not wall clock: concurrent operations are each counted whole, so the totals rank where the work is rather than summing to the run's duration. After each sync, the run's own log is read back and each job's share of it recorded, so the suite's biggest single command is not also its most opaque. Latest numbers and hotspots: `docs/planning/pc216-profile.md`.
 
 ## AI Agent Checklist
 

@@ -25,13 +25,14 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import itertools
 import json
 import os
 import re
 import subprocess
 import sys
 import time
-from collections.abc import AsyncIterator, Callable, Generator, Iterator
+from collections.abc import AsyncIterator, Callable, Coroutine, Generator, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, overload
@@ -197,9 +198,22 @@ _TIMING_ENV = "PCSWITCHER_IT_TIMING"
 #: whole run needs the samples, not the per-test summary the console gets.
 _TIMING_FILE_ENV = "PCSWITCHER_IT_TIMING_FILE"
 
-#: What a `pc-switcher sync` invocation looks like, for splitting the runs from everything a
-#: test does around them.
-_SYNC_COMMAND_MARKER = "pc-switcher sync"
+#: A `pc-switcher sync` INVOCATION, for splitting the runs from everything a test does around
+#: them. The target argument is part of the pattern so that a command merely carrying the
+#: phrase -- a config or registry body written with `printf`, say -- is not counted as a run.
+_SYNC_INVOCATION = re.compile(r"pc-switcher sync +(?:pc\d|\d{1,3}\.\d)")
+
+#: Reads the newest sync log on the machine that just ran one. Cheap next to the sync itself,
+#: and the tests delete the data directory in teardown, so afterwards is too late.
+_NEWEST_SYNC_LOG = "cat $(ls -t ~/.local/share/pc-switcher/logs/sync-*.log | head -1)"
+
+#: How many of a sync's individual waits to keep, worst first.
+_GAPS_PER_SYNC = 8
+
+#: The disk-space monitor's poll and the trace of what it read. It runs concurrently with
+#: whatever job is executing and logs on its own timer, so leaving its lines in the chain
+#: would charge the monitor for the work the job was doing while it polled.
+_DISK_POLL_EVENTS = ("df --block-size=1", "stdout: Filesystem")
 
 #: Every remote operation of the test in flight: (phase, kind, seconds, target, description).
 #: Module-global rather than fixture state because the patch spans the whole session, and
@@ -242,6 +256,60 @@ def _describe_get_file(remote: object, local: object, *_rest: object) -> str:
     return f"get_file {remote} -> {local}"
 
 
+async def _record_job_spans(
+    executor: RemoteExecutor, run_command: Callable[..., Coroutine[object, object, CommandResult]]
+) -> None:
+    """Record what each job of the sync that just ran cost, read off that run's own log.
+
+    A sync is one command to the test, so without this the biggest single cost in the suite
+    is also the most opaque.
+
+    Each gap between consecutive log lines is credited to the job that logged first, so the
+    credits partition the run rather than overlapping: a job's own first-to-last span would
+    hand the orchestrator (which logs at both ends) and the disk monitor (which logs
+    throughout) the whole run each. The two costs a partition cannot see are the startup
+    before the first line and the shutdown after the last; those stay in the sync's own
+    command time, which is recorded separately.
+
+    `run_command` is the UNPATCHED method: reading the log is measurement, not work the suite
+    would otherwise do, and it must not recurse into the wrapper that called this.
+    """
+    try:
+        result = await run_command(executor, _NEWEST_SYNC_LOG, timeout=30.0, login_shell=False)
+        lines = result.stdout.splitlines()
+    except Exception:
+        return  # a run whose log is already gone still has its command timings
+
+    entries: list[tuple[float, str, str]] = []
+    for line in lines:
+        try:
+            record = json.loads(line)
+            stamp = datetime.fromisoformat(record["timestamp"]).timestamp()
+        except json.JSONDecodeError, KeyError, TypeError, ValueError:
+            continue
+        event = str(record.get("event", ""))
+        if event.startswith(_DISK_POLL_EVENTS):
+            continue
+        entries.append((stamp, str(record.get("job", "unattributed")), event))
+    entries.sort()
+
+    target = _timing_target(executor)
+    credit: dict[str, float] = {}
+    gaps: list[tuple[float, str, str]] = []
+    for (started, job, event), (next_started, _job, _event) in itertools.pairwise(entries):
+        waited = next_started - started
+        credit[job] = credit.get(job, 0.0) + waited
+        gaps.append((waited, job, event))
+
+    for job, seconds in credit.items():
+        _timing_samples.append((_timing_phase, "job", seconds, target, f"job {job}"))
+    # The individual waits behind those totals, so a slow job can be read down to the step
+    # that made it slow. Only the worst few: a sync logs hundreds of lines, nearly all of
+    # them adjacent.
+    for waited, job, event in sorted(gaps, reverse=True)[:_GAPS_PER_SYNC]:
+        _timing_samples.append((_timing_phase, "gap", waited, target, f"gap {job}: {event}"))
+
+
 def _install_command_timing() -> None:
     """Time every remote operation `RemoteExecutor` offers, for the rest of the session.
 
@@ -257,11 +325,15 @@ def _install_command_timing() -> None:
         async def timed(self: RemoteExecutor, *args: object, **kwargs: object) -> object:
             started = time.monotonic()
             try:
-                return await original(self, *args, **kwargs)  # pyright: ignore[reportAny]
+                result = await original(self, *args, **kwargs)  # pyright: ignore[reportAny]
             finally:
+                description = describe(*args)
                 _timing_samples.append(
-                    (_timing_phase, kind, time.monotonic() - started, _timing_target(self), describe(*args))
+                    (_timing_phase, kind, time.monotonic() - started, _timing_target(self), description)
                 )
+            if kind == "command" and _SYNC_INVOCATION.search(description):
+                await _record_job_spans(self, original)  # pyright: ignore[reportAny]
+            return result  # pyright: ignore[reportAny]
 
         setattr(RemoteExecutor, name, timed)
 
@@ -329,8 +401,12 @@ def _flush_timing(nodeid: str) -> None:
     samples = list(_timing_samples)
     _timing_samples.clear()
 
-    syncs = [sample for sample in samples if _SYNC_COMMAND_MARKER in sample[4]]
-    around = [sample for sample in samples if _SYNC_COMMAND_MARKER not in sample[4]]
+    # Job totals and the individual waits behind them are derived from a sync's own log, so
+    # they are inside its command time -- kept out of both totals, and reported separately.
+    jobs = [sample for sample in samples if sample[1] == "job"]
+    commands = [sample for sample in samples if sample[1] not in {"job", "gap"}]
+    syncs = [sample for sample in commands if _SYNC_INVOCATION.search(sample[4])]
+    around = [sample for sample in commands if not _SYNC_INVOCATION.search(sample[4])]
     print(
         f"\n[timing] {nodeid}: "
         f"{sum(sample[2] for sample in syncs):.1f}s in {len(syncs)} sync(s), "
@@ -338,6 +414,8 @@ def _flush_timing(nodeid: str) -> None:
         file=sys.stderr,
         flush=True,
     )
+    for _phase, _kind, duration, _target, description in sorted(jobs, key=lambda s: -s[2])[:5]:
+        print(f"[timing]   {duration:6.1f}s  {description}", file=sys.stderr, flush=True)
     for _phase, _kind, duration, _target, description in sorted(around, key=lambda s: -s[2])[:5]:
         summary = _scrub(" ".join(description.split()))[:110]
         print(f"[timing]     {duration:6.1f}s  {summary}", file=sys.stderr, flush=True)
