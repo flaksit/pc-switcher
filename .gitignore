@@ -81,3 +81,15 @@ temp/
 
 .antigravitycli
 .planning/research/.cache/
+
+# GSD: installed per checkout (`npx @opengsd/gsd-core --claude --local`), never committed —
+# the installer bakes the checkout's absolute path into its commands and writes its hooks
+# to the (ignored) .claude/settings.local.json.
+/.claude/.gsd-profile
+/.claude/gsd-*.json
+/.claude/gsd-core/
+/.claude/gsd-migration-journal/
+/.claude/agents/gsd-*
+/.claude/commands/gsd-*
+/.claude/hooks/
+/.claude/scripts/

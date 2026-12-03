@@ -254,4 +254,6 @@ This project used **[SpecKit](https://github.com/github/spec-kit)**—a specific
 
 After that, we switched to **[GSD (Get Shit Done)](https://github.com/open-gsd/gsd-core)**, a bit more lightweight and with stricter validation that the implementation matches the spec. However, still much overhead, with research, planning and execution steps taking much more time and not necessarily more reliable than pure claude code with Opus or Fable.
 
+GSD is not committed: install it per checkout with `npx -y --package=@opengsd/gsd-core@latest -- gsd-core --claude --local` before using `/gsd-*` or `/do-issue`. The installer writes the checkout's absolute path into its commands and its hooks into `.claude/settings.local.json`, so a copy from another checkout does not work. Its files are in `.gitignore`.
+
 Now, considering more simple workflow: **[Matt Pocock's Skills](https://github.com/mattpocock/skills)**: keeping the essentials spec, TDD, validation, but leaving more to the AI agents that are really capable now.
