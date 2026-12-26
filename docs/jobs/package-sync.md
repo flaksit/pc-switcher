@@ -79,6 +79,8 @@ A snap's revision/channel change also takes two answers: nobody keeps a revision
 
 **Removal groups start at skip-now.** A bulk confirm can never silently delete something. So do groups that would overwrite an `apt.conf.d` file the target already holds.
 
+An apt package you approve is marked as manually installed on the target, also when it was already there as another package's dependency. `apt autoremove` then keeps it, and the next sync does not offer it again.
+
 Some questions come one-per-screen because they have to show you something first: a file body, a collateral package, an unreproducible item. A question about a file names it, then shows the file, then takes your answer; a file taller than your terminal is printed above the question instead, so none of it is cut off. Every question in the review has a blank line in front of it, whatever came before.
 
 An `apt.conf.d` file being added or deleted is shown whole; one both machines have with different content is shown as a side-by-side diff (target left, source right), or a unified diff on a terminal narrower than 100 columns. A repository conflict shows both copies whole instead: the source's, then the target's, which the answer would overwrite.
