@@ -225,6 +225,9 @@ flowchart TD
 - **PKG-FR-APT-ORIGIN-VERIFY**: After repository convergence and before the first install, the system MUST verify against the target's own real state that each approved install whose origin on the source is not the distribution's own will come from the source's origin. An install that would not MUST be refused as its own failure naming both origins, and the rest of the run MUST continue.  
   Lineage: 002-package-sync, ADR-020-D-ORIGIN-VERIFY  
   Impl: batched `apt-cache policy` re-read; `OriginClassifier._verify`
+- **PKG-FR-APT-MANUAL-MARK**: An approved apt package MUST be marked manually installed on the target once its install succeeds, in the same run, whatever its earlier mark or version there. Where the install fails, its mark MUST NOT be changed. Where the marking fails, the package MUST be reported as failed. A package apt changes only as collateral MUST keep its mark.  
+  Lineage: 002-package-sync, GitHub #308  
+  Impl: `PackageConverger._mark_manual`
 
 ### Removing and diverging
 
@@ -562,7 +565,7 @@ PR #269's own eight are owed on the same terms, and none of them is covered by t
 | [The model](../planning/package-sync-user-requirements.md#the-model) | `PKG-FR-SOURCE-INTENT` `PKG-FR-MANAGER-CONVERGES` `PKG-FR-APT-IDENTITY` `PKG-FR-DISTRO-ORIGIN` `PKG-FR-SNAP-IDENTITY` `PKG-FR-FLATPAK-IDENTITY` `PKG-FR-FLATPAK-ORIGIN-NOT-IDENTITY` `PKG-FR-VERSION-FLOAT` `PKG-FR-SNAP-REVISION` `PKG-FR-BLOCKS-DERIVED` `PKG-FR-REVIEW-FIRST` `PKG-FR-ONLY-APPROVED` `PKG-FR-BATCHED` `PKG-FR-ASK-AGAIN` `PKG-FR-CONSENT-BEFORE-CHANGE` `PKG-FR-ASK-ABOUT-SOFTWARE` `PKG-FR-ASK-WHEN-NOT-DERIVABLE` `PKG-FR-REMOVAL-DISTINCT` |
 | [What happens during a sync](../planning/package-sync-user-requirements.md#what-happens-during-a-sync) | `PKG-FR-NAME-THE-MACHINES` `PKG-FR-EFFECT-NOT-MECHANISM` `PKG-FR-ANSWERS-AS-A-SET` `PKG-FR-SUBJECT-FIRST` `PKG-FR-ABORT` `PKG-FR-APPLY-FLAGS` `PKG-FR-APPLY-FLAGS-SCOPE` `PKG-FR-APPLY-FLAGS-NO-MARK` `PKG-FR-APPLY-FLAGS-OUTCOME` `PKG-FR-CONFIRM-EACH` `PKG-FR-NO-TERMINAL` `PKG-FR-DRY-RUN` `PKG-FR-LOG-DECISIONS` `PKG-FR-LOG-ACTIONS` `PKG-FR-LOG-VERBATIM` `PKG-FR-CREDENTIAL-PRIVACY` `PKG-FR-SUDO-PRECONDITION` `PKG-FR-APT-DPKG-LOCK` `PKG-FR-APT-REPO-HEALTH` `PKG-FR-APT-TIMER-PAUSE` `PKG-FR-HARMLESS-DEFAULT` |
 | [Decisions and their memory](../planning/package-sync-user-requirements.md#decisions-and-their-memory-machine-specific) | `PKG-FR-SKIP-ONCE` `PKG-FR-MACHINE-SPECIFIC` `PKG-FR-MARK-SIDE` `PKG-FR-MARK-LIFETIME` `PKG-FR-NO-MARK-ON-ORIGIN` `PKG-FR-NO-MARK-ON-REPORT` `PKG-FR-NO-MARK-ON-SNAP-REVISION` |
-| [apt / Installing](../planning/package-sync-user-requirements.md#installing) | `PKG-FR-APT-ORIGIN-DISCLOSURE` `PKG-FR-APT-ORIGIN-DERIVED` `PKG-FR-APT-ORIGIN-UNREPLICABLE` `PKG-FR-APT-ORIGIN-VERIFY` |
+| [apt / Installing](../planning/package-sync-user-requirements.md#installing) | `PKG-FR-APT-ORIGIN-DISCLOSURE` `PKG-FR-APT-ORIGIN-DERIVED` `PKG-FR-APT-ORIGIN-UNREPLICABLE` `PKG-FR-APT-ORIGIN-VERIFY` `PKG-FR-APT-MANUAL-MARK` |
 | [apt / Removing a package](../planning/package-sync-user-requirements.md#removing-a-package) | `PKG-FR-APT-REMOVE` |
 | [apt / Reporting without acting](../planning/package-sync-user-requirements.md#reporting-without-acting) | `PKG-FR-APT-SAME` `PKG-FR-APT-VERSION-DIFF` `PKG-FR-APT-ORIGIN-DIFF` |
 | [apt / Holds](../planning/package-sync-user-requirements.md#holds) | `PKG-FR-HOLD-WITHOUT-PACKAGE` `PKG-FR-APT-HELD-TARGET` `PKG-FR-APT-HOLD-VERSION` `PKG-FR-APT-HOLD-INERT` |

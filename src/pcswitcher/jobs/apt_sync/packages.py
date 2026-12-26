@@ -143,7 +143,9 @@ class PackageConverger:
 
         Every outcome is recorded against the package name, because the hold that may follow
         it must not be registered for a package that never landed
-        (`PKG-FR-APT-HOLD-INERT`).
+        (`PKG-FR-APT-HOLD-INERT`). The outcome is the install's alone: a package that landed
+        and could not be marked manual fails its own item, and its hold still has something
+        to freeze.
 
         The mid-apply collateral question comes first, and comes once: before this run's
         first install command rather than between two of them, so every question is put
@@ -169,7 +171,31 @@ class PackageConverger:
             self._install_outcome[name] = str(exc)
             raise
         self._install_outcome[name] = None if result.success else result.stderr.strip()
+        if result.success:
+            await self._mark_manual(name)
         return result
+
+    async def _mark_manual(self, name: str) -> None:
+        """Put the package just installed in the target's `apt-mark showmanual` set
+        (`PKG-FR-APT-MANUAL-MARK`), raising where that fails.
+
+        `apt-get install <name>` does not do so reliably. Measured on `ubuntu:24.04` (apt
+        2.8.3) for a package marked automatic that another installed package depends on or
+        recommends: apt marks it manual when it is already at the wanted version, and leaves
+        it automatic when it upgrades or downgrades it. Issued after every install rather
+        than only for those cases: marking a manual package again exits 0 and changes
+        nothing, so there is no state to read first.
+        """
+        result = await self._target.run_command(
+            f"sudo apt-mark manual {shlex.quote(name)}",
+            login_shell=False,
+            mutates=f"mark apt package {name} as manually installed on {self._machines.target}",
+        )
+        if not result.success:
+            raise ConvergeItemFailed(
+                f"{name} was installed on {self._machines.target} but could not be marked as manually installed, "
+                f"so apt may remove it as an unused dependency: {result.stderr.strip()}"
+            )
 
     async def _install(
         self, name: str, diff: ItemDiff, diffs: Sequence[ItemDiff], decisions: Mapping[str, Decision]

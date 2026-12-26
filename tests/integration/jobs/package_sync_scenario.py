@@ -2074,6 +2074,121 @@ async def publish_a_pinned_lower_version(executor: BashLoginRemoteExecutor, name
     return repo_dir, list_filename, pin_filename
 
 
+@dataclass(frozen=True)
+class DependencySubjects:
+    """The packages `publish_versioned_dependencies` publishes, and what undoes it."""
+
+    #: Repository candidate 2.0, above the 1.0 the target gets.
+    upgraded: str
+    #: Pinned to 2.0, below the 3.0 the target gets.
+    downgraded: str
+    #: A dependency of `upgraded`, whose 2.0 needs this at 2.0.
+    collateral: str
+    #: Depends on the first two, which is what makes apt leave them automatic.
+    dependent: str
+    repo_dir: str
+    list_filename: str
+    pin_filename: str
+
+
+def dependency_subjects() -> DependencySubjects:
+    """Unique names for one use of `publish_versioned_dependencies`, the same on both machines."""
+    uniq = uuid4().hex[:12]
+    return DependencySubjects(
+        upgraded=f"pcswitcher-it-up-{uniq}",
+        downgraded=f"pcswitcher-it-down-{uniq}",
+        collateral=f"pcswitcher-it-aux-{uniq}",
+        dependent=f"pcswitcher-it-needs-{uniq}",
+        repo_dir=f"/opt/pcswitcher-it-deps-{uniq}",
+        list_filename=f"pcswitcher-it-deps-{uniq}.list",
+        pin_filename=f"pcswitcher-it-deps-{uniq}",
+    )
+
+
+async def publish_versioned_dependencies(
+    executor: BashLoginRemoteExecutor,
+    subjects: DependencySubjects,
+    *,
+    install: Sequence[str],
+    automatic: Sequence[str],
+) -> None:
+    """On `executor`: publish every version of `subjects` in a flat `file:` repository, pin
+    `downgraded` to 2.0, install the `install` arguments and mark `automatic` automatic.
+    Undone by `remove_the_rival_candidate`.
+
+    Run on BOTH machines with the same `subjects`, so the declaration and the pin are
+    byte-identical and neither is anything for a run to converge.
+    """
+    controls = [
+        synthetic_control(subjects.collateral, version="1.0"),
+        synthetic_control(subjects.collateral, version="2.0"),
+        synthetic_control(subjects.upgraded, version="1.0", depends=subjects.collateral),
+        synthetic_control(subjects.upgraded, version="2.0", depends=f"{subjects.collateral} (>= 2.0)"),
+        synthetic_control(subjects.downgraded, version="2.0"),
+        synthetic_control(subjects.downgraded, version="3.0"),
+        synthetic_control(subjects.dependent, depends=f"{subjects.upgraded}, {subjects.downgraded}"),
+    ]
+    builds: list[str] = []
+    index: list[str] = []
+    for number, control in enumerate(controls):
+        stem = f"deb-{number}"
+        builds += [
+            f'mkdir --parents "$work/{stem}/DEBIAN"',
+            f'printf %s {shlex.quote(control)} > "$work/{stem}/DEBIAN/control"',
+            f'dpkg-deb --build "$work/{stem}" "$work/{stem}.deb" > /dev/null',
+        ]
+        index += packages_index_stanza(stem, control)
+    pin_body = f"Package: {subjects.downgraded}\nPin: version 2.0\nPin-Priority: 1000\n"
+
+    build = "\n".join(
+        (
+            "set -euo pipefail",
+            "work=$(mktemp --directory)",
+            *builds,
+            f"sudo mkdir --parents {shlex.quote(subjects.repo_dir)}",
+            f'sudo cp "$work"/*.deb {shlex.quote(subjects.repo_dir)}/',
+            "{",
+            *index,
+            f"}} | sudo tee {shlex.quote(f'{subjects.repo_dir}/Packages')} > /dev/null",
+            f"printf '%s\\n' {shlex.quote(f'deb [trusted=yes] file:{subjects.repo_dir} ./')}"
+            f" | sudo tee {shlex.quote(f'{APT_SOURCES_DIR}/{subjects.list_filename}')} > /dev/null",
+            f"printf %s {shlex.quote(pin_body)}"
+            f" | sudo tee {shlex.quote(f'{APT_PREFERENCES_DIR}/{subjects.pin_filename}')} > /dev/null",
+        )
+    )
+    built = await executor.run_command(build, login_shell=False, timeout=60.0)
+    assert built.success, f"Failed to publish the versioned dependencies: {built.stderr}"
+
+    updated = await apt_get_update_for(executor, f"{APT_SOURCES_DIR}/{subjects.list_filename}")
+    assert updated.success, f"apt-get update failed after adding {subjects.repo_dir}: {updated.stderr}"
+
+    installed = await executor.run_command(
+        f"sudo DEBIAN_FRONTEND=noninteractive apt-get install --assume-yes {shlex.join(install)}"
+        f" && sudo apt-mark auto {shlex.join(automatic)}",
+        login_shell=False,
+        timeout=120.0,
+    )
+    assert installed.success, f"Failed to install {install} from {subjects.repo_dir}: {installed.stderr}"
+
+
+async def versions_and_manual_marks(
+    executor: BashLoginRemoteExecutor, names: Sequence[str]
+) -> dict[str, tuple[str, bool]]:
+    """`{name: (installed version, in apt-mark showmanual)}`, asked of `executor`'s own managers."""
+    versions, manual = await asyncio.gather(
+        executor.run_command(
+            f"dpkg-query --show --showformat='${{Package}}\\t${{Version}}\\n' {shlex.join(names)}",
+            login_shell=False,
+            timeout=15.0,
+        ),
+        executor.run_command("apt-mark showmanual", login_shell=False, timeout=15.0),
+    )
+    assert versions.success and manual.success, f"{versions.stderr}\n{manual.stderr}"
+    marked = set(nonblank_lines(manual.stdout))
+    rows = (line.split("\t") for line in nonblank_lines(versions.stdout))
+    return {name: (version, name in marked) for name, version in rows}
+
+
 # The two files `PKG-FR-DISTRO-FILES` gates on the target's Ubuntu Pro attachment, with the real
 # stanzas `pro enable` writes. Their `Signed-By:` keyrings ship with `ubuntu-pro-client`
 # on every Ubuntu 24.04, attached or not, so this is the file set a genuinely attached
