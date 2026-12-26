@@ -14,9 +14,13 @@ from pcswitcher.jobs.packages.apt_policy import (
     candidate_origins_by_package,
     installed_origins_by_package,
     normalise_repo_uri,
-    packages_installed_from_no_repository,
+    packages_no_repository_can_install,
 )
-from tests.unit.jobs.unreproducible_harness import POLICY_NEWER_THAN_REPO, POLICY_OLDER_THAN_REPO
+from tests.unit.jobs.unreproducible_harness import (
+    POLICY_NEWER_THAN_REPO,
+    POLICY_OLDER_THAN_REPO,
+    POLICY_PHASED_UPDATE_LAGGARD,
+)
 
 # `firefox`, not installed: the archive's only candidate carries epoch 1, which is the fact
 # `PKG-FR-PIN-ALWAYS` rests on. Verbatim.
@@ -190,6 +194,36 @@ class TestCandidateOrigins:
         assert result["docker.io"] == frozenset()
 
 
+class TestPackagesNoRepositoryCanInstall:
+    """The predicate both package jobs decide ownership with: has apt a repository it can
+    install this name from, whatever version either machine holds.
+    """
+
+    def test_an_installed_version_the_archive_superseded_is_apts_business(self) -> None:
+        """The #285 shape. `.17` is in no repository any more, but apt's candidate is the
+        `.18` the archive moved to — a phased update in progress, not a hand `.deb`.
+        """
+        assert packages_no_repository_can_install(POLICY_PHASED_UPDATE_LAGGARD, ["qemu-guest-agent"]) == frozenset()
+
+    def test_a_package_no_repository_carries_is_flagged(self) -> None:
+        """The hand `.deb`: apt's candidate is dpkg's own record of what is installed, which
+        is not a repository.
+        """
+        assert packages_no_repository_can_install(POLICY_HAND_DEB, ["code"]) == frozenset({"code"})
+
+    def test_a_name_pinned_out_of_every_repository_is_flagged(self) -> None:
+        """`Candidate: (none)`: apt has repository versions and will install none of them, so
+        no repository can put this package on the other machine either.
+        """
+        assert packages_no_repository_can_install(POLICY_NO_CANDIDATE, ["docker.io"]) == frozenset({"docker.io"})
+
+    def test_a_name_apt_printed_no_block_for_is_never_flagged(self) -> None:
+        """Absence is not evidence: one failed command must not declare a whole machine's
+        packages unreproducible.
+        """
+        assert packages_no_repository_can_install(POLICY_HAND_DEB, ["code", "gh"]) == frozenset({"code"})
+
+
 class TestInstalledOriginsUnderTheSharedWalk:
     """The installed-row answers that must not move now that both parsers share one walk."""
 
@@ -205,17 +239,17 @@ class TestInstalledOriginsUnderTheSharedWalk:
         assert installed_origins_by_package(POLICY_ARCHIVE_CANDIDATE_UNINSTALLED)["firefox"] == frozenset()
 
     def test_an_installed_version_the_repository_dropped_falls_back_to_the_candidates_origins(self) -> None:
-        """G190 — Google's repository keeps only its latest build, so the installed row names
+        """G221 — Google's repository keeps only its latest build, so the installed row names
         only dpkg; the package is still tracked from that repository."""
         assert installed_origins_by_package(POLICY_OLDER_THAN_REPO)["google-chrome-stable"] == frozenset(
             {"https://dl.google.com/linux/chrome-stable/deb"}
         )
-        assert packages_installed_from_no_repository(POLICY_OLDER_THAN_REPO, ["google-chrome-stable"]) == frozenset()
+        assert packages_no_repository_can_install(POLICY_OLDER_THAN_REPO, ["google-chrome-stable"]) == frozenset()
 
     def test_a_hand_deb_is_its_own_candidate_so_the_fallback_finds_no_repository(self) -> None:
         """A hand-installed `.deb`, and one newer than the repository: each is its own candidate."""
         assert installed_origins_by_package(POLICY_HAND_DEB)["code"] == frozenset()
-        assert packages_installed_from_no_repository(POLICY_NEWER_THAN_REPO, ["mytool"]) == frozenset({"mytool"})
+        assert packages_no_repository_can_install(POLICY_NEWER_THAN_REPO, ["mytool"]) == frozenset({"mytool"})
 
     def test_a_pinned_out_package_still_reports_its_installed_origins(self) -> None:
         """`Candidate: (none)` says nothing about where the installed copy came from."""
@@ -244,7 +278,7 @@ class TestFourCharacterPriorities:
 
     def test_a_1000_pinned_vendor_package_is_not_a_hand_installed_deb(self) -> None:
         """The reported symptom: `manual_deb_sync` listed Mozilla's `firefox`."""
-        assert packages_installed_from_no_repository(POLICY_MOZILLA_FIREFOX_INSTALLED, ["firefox"]) == frozenset()
+        assert packages_no_repository_can_install(POLICY_MOZILLA_FIREFOX_INSTALLED, ["firefox"]) == frozenset()
 
     def test_a_negative_four_character_priority_is_still_an_origin(self) -> None:
         assert installed_origins_by_package(POLICY_NEGATIVE_FOUR_CHARACTER_PRIORITY)["git"] == frozenset(

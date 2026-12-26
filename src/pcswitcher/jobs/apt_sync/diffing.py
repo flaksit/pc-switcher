@@ -5,9 +5,10 @@ This is apt's own, not the base class's (`PKG-FR-JOB-INDEPENDENCE`): while the p
 ids they never fill in, and each wrote its own diff anyway — because what a diff even IS
 differs per ecosystem. `packages/items.py` keeps the taxonomy every manager is keyed on.
 
-Pure over captured facts, with two exceptions that read a file: a pin and a repository
-offered for DELETION are shown to the user whole, and a filename alone gives them nothing to
-decide from. Both fetch content only for the files their own direction implicates.
+Pure over captured facts, with three exceptions that read a file: a pin and a repository
+offered for DELETION, and an `apt.conf.d` file offered for OVERWRITE, are shown to the user
+whole — a filename, or a digest of it, gives them nothing to decide from. Each fetches
+content only for the files its own direction implicates.
 """
 
 from __future__ import annotations
@@ -337,13 +338,17 @@ async def diff_apt_configs(
     target_digests: Mapping[str, str],
     machines: Machines,
 ) -> tuple[list[ItemDiff], dict[str, FileBodies]]:
-    """Config-file diffs by filename identity, plus each implicated file's bodies keyed by
-    filename (`PKG-FR-APTCONF`).
+    """Config-file diffs — filename identity, whole-file digest comparison — plus each
+    implicated file's bodies keyed by filename (`PKG-FR-APTCONF`).
 
-    Identity and change detection stay digest-only; the bodies are read for the review, and
-    only for a file a diff implicates — one `sudo cat` per file per machine holding it. A
-    digest pair tells the user nothing about how their apt would behave differently, so the
-    screen shows the file being added or deleted whole and a changed file as a diff.
+    The digest is the comparison and never the evidence (#277): a digest pair tells the user
+    nothing about how their apt would behave differently. The screen shows a file being
+    added or deleted whole and a changed file as a diff, so no diff carries a detail line.
+
+    One `sudo cat` per machine holding a file a diff implicates — never per file in the
+    directory, and nothing at all where the two directories agree, which is nearly every
+    run. The read is guarded (`read_file_content`, ADR-022): silence fails the job rather
+    than showing an empty panel the user would read as an empty file.
     """
     names = diff_filenames(source_digests, target_digests)
     diffs: list[ItemDiff] = []

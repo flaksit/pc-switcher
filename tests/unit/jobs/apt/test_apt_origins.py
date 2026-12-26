@@ -178,7 +178,7 @@ class TestAPackageTheTargetCannotResolveYet:
 
     @pytest.mark.asyncio
     async def test_a_candidate_apt_refuses_before_the_writes_is_deferred_not_fatal(self) -> None:
-        """A79 — the plan-time rehearsal sees the target before the source's pins land. A
+        """A81 — the plan-time rehearsal sees the target before the source's pins land. A
         candidate apt's resolver refuses there (measured: `python3-pip` pulling ESM's
         `python3-wheel`, which the PPA's `python3-setuptools` Breaks, on a target still
         missing the source's ESM-excluding pin) is deferred to the post-write rehearsal; the
@@ -675,7 +675,7 @@ class TestOriginEnforcement:
 
     @pytest.mark.asyncio
     async def test_a_dependent_of_a_refused_install_names_that_refusal(self) -> None:
-        """A78 — `python3-pip` needing the PPA's `python3-wheel`, which the target would take from
+        """A82 — `python3-pip` needing the PPA's `python3-wheel`, which the target would take from
         ESM instead: apt answers the dependent with `you have held broken packages`, naming
         neither the dependency nor a reason. The dependent's failure names `pkg-b` and why it
         was refused — although `pkg-a` converges first, before `pkg-b`'s own failure exists.

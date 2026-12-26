@@ -529,7 +529,7 @@ class TestUnownedValidate:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("host", [Host.SOURCE, Host.TARGET])
     async def test_no_passwordless_sudo_yields_validation_error_naming_find(self, host: Host) -> None:
-        """K130 — detection lists the scan roots with `sudo find` on both machines, so a
+        """K140 — detection lists the scan roots with `sudo find` on both machines, so a
         missing grant is refused before the run starts, with the grant to add."""
         no_sudo: dict[str, Answer] = {
             "sudo --non-interactive true": CommandResult(1, "", "sudo: a password is required")
@@ -548,7 +548,7 @@ class TestUnownedValidate:
 
     @pytest.mark.asyncio
     async def test_every_detection_find_runs_as_root(self) -> None:
-        """K131 — a root-only directory such as `/opt/containerd` (`drwx--x--x root`) cannot
+        """K141 — a root-only directory such as `/opt/containerd` (`drwx--x--x root`) cannot
         be listed by an unprivileged `find`, which would fail the job; every `find` the scan
         runs is elevated."""
         context, source, _target = make_context(
@@ -688,7 +688,7 @@ class TestMarksFollowWhatTheMachineHolds:
 
     @pytest.mark.asyncio
     async def test_existence_is_checked_as_root_behind_a_witness(self) -> None:
-        """K132 — a marked path under a root-only directory is invisible to an unprivileged
+        """K142 — a marked path under a root-only directory is invisible to an unprivileged
         `test -e`, so every test runs under sudo; and since `sudo test -e` exits 1 for a
         refused sudo as for a missing path, a `sudo test -d /` witness fails the whole check
         first rather than letting a refusal read as every marked path gone."""
@@ -782,7 +782,7 @@ class TestRemovingAPathTheSourceDropped:
         assert issued.kwargs["mutates"]
         (group,) = [g for g in plan.groups if g.action == DiffAction.REMOVE.value]
         assert group.note is not None
-        assert "outside these directories" in group.note
+        assert "outside these folders. Remove them manually." in group.note
 
 
 class TestTheInstalledVersionSnippet:

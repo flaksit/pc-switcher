@@ -25,7 +25,7 @@ class TestUnmetDependencies:
     """The dependency names apt's failed rehearsal blames, read from its unmet-dependencies block."""
 
     def test_the_first_line_and_its_continuations_are_both_read(self) -> None:
-        """A78 — apt's own output from a real target (python3-pip under ESM), plus a continuation
+        """A82 — apt's own output from a real target (python3-pip under ESM), plus a continuation
         line in the shape apt prints for a second unmet dependency of the same package."""
         stdout = (
             "Some packages could not be installed. This may mean that you have\n"
@@ -37,7 +37,7 @@ class TestUnmetDependencies:
         assert unmet_dependencies(stdout) == ("python3-wheel", "python3", "libfoo1")
 
     def test_a_clean_transaction_blames_nothing(self) -> None:
-        """A78 — nothing outside that block is read as a dependency."""
+        """A82 — nothing outside that block is read as a dependency."""
         assert unmet_dependencies("Inst pkg-a (1.0)\nConf pkg-a (1.0)\n") == ()
 
 

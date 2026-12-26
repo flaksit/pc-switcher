@@ -51,6 +51,7 @@ from pcswitcher.jobs.apt_sync.items import (
     REPO_GROUP_CLASSES,
     REPO_REMOVAL_VERBS,
     UNRECORDABLE_ITEM_ID_PREFIXES,
+    config_filename,
     is_collateral_diff,
     is_repo_removal_diff,
     package_name,
@@ -71,10 +72,19 @@ from pcswitcher.jobs.packages.review import (
     ReviewEntry,
     ReviewGroup,
     ReviewOutcome,
+    change_title,
 )
 from pcswitcher.jobs.packages.state import DecisionEntry, filter_inert, marks_on_either
 from pcswitcher.jobs.packages.sync_core import ConvergeItemFailed, PackagePlan, PackageSyncJob
-from pcswitcher.models import CommandResult, FirstSyncScope, Host, LogLevel, SyncAborted, ValidationError
+from pcswitcher.models import (
+    CommandResult,
+    FirstSyncScope,
+    Host,
+    LogLevel,
+    RunPause,
+    SyncAborted,
+    ValidationError,
+)
 from pcswitcher.sudoers import passwordless_sudo_hint
 
 
@@ -104,7 +114,10 @@ class AptSyncJob(PackageSyncJob):
     """
 
     name: ClassVar[str] = "apt_sync"
+    display_name: ClassVar[str] = "Apt packages"
     manager_id: ClassVar[str] = "apt"
+    item_noun: ClassVar[str] = "apt package"
+    item_noun_plural: ClassVar[str] = "apt packages"
 
     # No configurable properties yet: this slice needs nothing beyond the enable flag in
     # sync_jobs. `enabled_item_classes`-style filtering is premature until more item
@@ -125,7 +138,7 @@ class AptSyncJob(PackageSyncJob):
             probe=self._probe,
             machines=self.machines,
             job_name=self.name,
-            manager_id=self.manager_id,
+            job_display_name=self.display_name,
             log=self._log,
         )
         # `{filename: RepoConflict}` for the differing repository files that feed
@@ -366,13 +379,20 @@ class AptSyncJob(PackageSyncJob):
         # unmatched — an install of a package the target already has, or a removal of one
         # the source still has.
         marked = marks_on_either(source_decisions, target_decisions)
-        captured, source_origins = await self._probe.capture_source_items()
-        source_items = await filter_inert(captured, marked)
-        # Both manifests drop the hand-`.deb` installs `manual_installs_sync` owns before
-        # anything is diffed (`PKG-FR-DEB-OWNERSHIP`), and the target's exclusion rides in
-        # the same batched policy call that answers this run's origin questions.
+        captured, source_origins, source_no_repository = await self._probe.capture_source_items()
+        # ONE verdict per NAME, applied to BOTH manifests (`PKG-FR-DEB-OWNERSHIP`): the
+        # source's answer decides for every name the source HAS, and only a name the source
+        # does not have is decided by the target's own. Asking each machine separately gives
+        # one name two verdicts, and a name withheld from one manifest while the other keeps
+        # it is exactly a removal — which is what an installed version the archive had
+        # superseded produced on whichever machine lagged a phased update (#285).
+        source_names = {item.name for item in captured}
+        source_items = [item for item in await filter_inert(captured, marked) if item.name not in source_no_repository]
+        # The target is asked about the surviving source names only: a name already withheld
+        # must reach no downstream target read, the policy probe included.
         target_captured, policy = await self._probe.capture_target_items([item.name for item in source_items])
-        target_items = await filter_inert(target_captured, marked)
+        withheld = source_no_repository | {n for n in policy.no_repository_can_install if n not in source_names}
+        target_items = [item for item in await filter_inert(target_captured, marked) if item.name not in withheld]
         source_hold_names, target_hold_names = await self._probe.collect_hold_sets()
         await self._refuse_holds_without_their_package(source_hold_names, target_hold_names)
         origin_plan = origins.classify(source_items, target_items, policy, source_origins)
@@ -632,10 +652,10 @@ class AptSyncJob(PackageSyncJob):
             if keeping:
                 in_use[filename] = keeping
                 self._log(
-                    Host.TARGET,
                     LogLevel.FULL,
                     f"keeping repository {filename}: {self.machines.target} still installs "
                     f"{', '.join(keeping)} from it, so its deletion is not offered",
+                    host=Host.TARGET,
                 )
         self._conflicts = await self._probe.capture_repo_conflicts(
             {
@@ -683,7 +703,7 @@ class AptSyncJob(PackageSyncJob):
         entry = super()._review_entry(diff, verb)
         if diff.item_class is not ItemClass.APT_CONFIG:
             return entry
-        bodies = self._config_bodies.get(diff.item_id.removeprefix(APT_CONFIG_ID_PREFIX))
+        bodies = self._config_bodies.get(config_filename(diff.item_id))
         if bodies is None:
             return entry
         if bodies.target is not None and bodies.source is not None:
@@ -749,7 +769,8 @@ class AptSyncJob(PackageSyncJob):
                     action=REPO_REMOVAL_REVIEW_ACTION,
                     # The manager belongs INSIDE the sentence — "apt repositories" is what
                     # the files are, while a trailing "(apt)" reads as a tag on the question.
-                    title=f"Delete {self.manager_id} {words.plural} {self.machines.source} no longer has",
+                    title=change_title("delete", words.plural, self.machines.target),
+                    item_noun=words.singular,
                     entries=tuple(
                         ReviewEntry(
                             item_id=diff.item_id,
@@ -789,7 +810,10 @@ class AptSyncJob(PackageSyncJob):
         return ReviewGroup(
             manager=self.manager_id,
             action=REPO_CONFLICT_REVIEW_ACTION,
-            title=f"Resolve {self.manager_id} repository conflicts",
+            title=change_title("resolve", "apt repository conflicts", self.machines.target),
+            # What one entry IS, for the heading each file's own screen opens on. The
+            # flatpak conflict carries none: its labels already read "<name> remote (user)".
+            item_noun="apt repository file",
             entries=tuple(
                 ReviewEntry(
                     item_id=f"{CONFLICT_ID_PREFIX}{filename}",
@@ -901,10 +925,10 @@ class AptSyncJob(PackageSyncJob):
             if keeping:
                 kept[filename] = keeping
                 self._log(
-                    Host.TARGET,
                     LogLevel.FULL,
                     f"keeping repository {filename}: {self.machines.target} still installs "
                     f"{', '.join(keeping)} from it, so its deletion is not offered",
+                    host=Host.TARGET,
                 )
         return kept
 
@@ -1015,10 +1039,10 @@ class AptSyncJob(PackageSyncJob):
 
         for filename, keeping in withheld.items():
             self._log(
-                Host.TARGET,
                 LogLevel.FULL,
                 f"keeping repository {filename}: {self.machines.target} still installs "
                 f"{', '.join(keeping)} from it, so its approved deletion is not applied",
+                host=Host.TARGET,
             )
         return ReviewOutcome(
             decisions={
@@ -1070,16 +1094,16 @@ class AptSyncJob(PackageSyncJob):
         if self.context.dry_run:
             work = self._work
             for dest in work.derived.all_writes():
-                self._log(Host.TARGET, LogLevel.FULL, f"[dry-run] Would write {dest} from {self.machines.source}")
+                self._log(LogLevel.FULL, f"[dry-run] Would write {dest} from {self.machines.source}", host=Host.TARGET)
             if self._accepted_plan is not None and self._accepted_outcome is not None:
                 diffs = self._accepted_plan.diffs
                 decisions = self._accepted_outcome.decisions
                 surviving = work.keyrings.surviving_refs(diffs, decisions, work.derived.written_source_filenames)
                 for _local, dest in work.keyrings.writes(surviving):
                     self._log(
-                        Host.TARGET,
                         LogLevel.FULL,
                         f"[dry-run] Would write signing key {dest} from {self.machines.source}",
+                        host=Host.TARGET,
                     )
                 if any(
                     diff.item_class is ItemClass.APT_SOURCE
@@ -1090,9 +1114,9 @@ class AptSyncJob(PackageSyncJob):
                 ):
                     for dest in work.keyrings.unreferenced(surviving):
                         self._log(
-                            Host.TARGET,
                             LogLevel.FULL,
                             f"[dry-run] Would delete signing key {dest}, which no repository would reference",
+                            host=Host.TARGET,
                         )
         await super().apply()
 
@@ -1233,9 +1257,21 @@ class AptSyncJob(PackageSyncJob):
         """Name this job's destructive first-sync scope (ADR-015): the manual-install set."""
         return FirstSyncScope(
             job_name=cls.name,
+            job_display_name=cls.display_name,
             scope_items=["apt packages (manually-installed set)"],
             mechanism="apt-get install/remove per item, after review",
         )
+
+    @classmethod
+    @override
+    def declare_run_pauses(cls) -> frozenset[RunPause]:
+        """Ubuntu's own updater takes the dpkg frontend lock this job converges under.
+
+        `validate()` can only refuse a run whose lock is ALREADY held
+        (`PKG-FR-APT-DPKG-LOCK`); it cannot stop `apt-daily-upgrade.timer` from firing
+        halfway through the apply.
+        """
+        return frozenset({RunPause.APT_UPDATE_TIMERS})
 
 
 # Declared, although the machine's own apt state is untouched: the check writes package
