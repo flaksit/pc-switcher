@@ -113,7 +113,7 @@ Those three are the only sources of a `V`. A `V` is a claim about a test that ru
 | A24 | Atlas declares an origin in two source files, one of which also declares another repository | Every file declaring the origin is taken as serving it — the union, not a pick | U | `test_apt_probe:TestOriginCapture::test_source_files_serving_is_the_union_of_every_file_declaring_an_origin` |
 | A25 | Atlas has an origin no file on Atlas declares | No file serves it | U | `test_apt_probe:TestOriginCapture::test_an_origin_no_file_declares_serves_from_nowhere` |
 
-### A.3 Installing — every edge of the Installing flowchart (articles: PKG-FR-APT-ORIGIN-DISCLOSURE, PKG-FR-APT-ORIGIN-DERIVED, PKG-FR-APT-ORIGIN-UNREPLICABLE, PKG-FR-APT-ORIGIN-VERIFY)
+### A.3 Installing — every edge of the Installing flowchart (articles: PKG-FR-APT-ORIGIN-DISCLOSURE, PKG-FR-APT-ORIGIN-DERIVED, PKG-FR-APT-ORIGIN-UNREPLICABLE, PKG-FR-APT-ORIGIN-VERIFY, PKG-FR-APT-MANUAL-MARK)
 
 Flowchart edges are named in the Scenario column as `A→B`, `B→C`, etc.
 
@@ -149,6 +149,9 @@ Flowchart edges are named in the Scenario column as `A→B`, `B→C`, etc.
 | A51 | Approving `pkg-a` carries Atlas's `foo.sources` and its key; both land and the install proceeds | The user is asked exactly once for the whole run — no separate question for the repository, and none after it lands | U | `test_apt_job:TestOneReviewPerRun::test_a_package_the_target_had_no_candidate_for_is_installed_in_one_review` (also the branch C1 names) |
 | A75 | Atlas's `pkg-a` comes from `vendor.example.com`, whose build only outranks the archive because of the `preferences.d/mozilla` pin Atlas holds; the user approves the install | The pin is on Nomad before the repository file and before the refresh that reads it, with no question of its own and none once it lands — one approval carries the repository, the key and the pin alike | U | `test_apt_etc_apt:TestRepoGroupOrdering::test_pins_travel_without_a_review_line_and_land_before_the_sources` (pin, then source file, then refresh; the only actionable review entry is `apt:package:pkg-a`) |
 | A82 | `pkg-a` depends on `pkg-b`; both are approved, `pkg-b` is refused as in A42, and `pkg-a` converges first | `pkg-a` fails naming `pkg-b` and `pkg-b`'s own refusal, not apt's `you have held broken packages`; neither installs | U | `test_apt_origins:TestOriginEnforcement::test_a_dependent_of_a_refused_install_names_that_refusal`; `test_apt_commands:TestUnmetDependencies` |
+| A83 | Nomad has `pkg-a` as an automatically installed dependency at another version than Atlas; the install is approved, and apt changes `auto-dep` with it | After the install `pkg-a` is in Nomad's `apt-mark showmanual`, after an upgrade and a downgrade alike; `auto-dep` stays automatic | U V | `test_apt_packages:TestAnApprovedPackageIsMarkedManual::test_only_the_approved_package_is_marked_after_its_install`; `test_package_sync:TestAnApprovedDependencyBecomesManual::test_an_approved_automatic_package_is_manual_after_an_upgrade_or_a_downgrade` |
+| A84 | An approved install of `pkg-a` fails | `pkg-a`'s mark is not touched | U | `test_apt_packages:TestAnApprovedPackageIsMarkedManual::test_a_failed_install_marks_nothing` |
+| A85 | `pkg-a` installs and `apt-mark manual` fails; Atlas holds `pkg-a` | `pkg-a` is reported failed with apt's error; `pkg-b` still converges, and the hold lands because the package did | U | `test_apt_packages:TestAnApprovedPackageIsMarkedManual::test_a_failed_marking_fails_that_item_alone` |
 
 ### A.4 Removing (article: PKG-FR-APT-REMOVE)
 

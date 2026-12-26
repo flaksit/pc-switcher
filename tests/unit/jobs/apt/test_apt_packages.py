@@ -75,6 +75,87 @@ class TestConverge:
         assert real_installs(target) == [f"{REAL_INSTALL} pkg-a"]
 
 
+class TestAnApprovedPackageIsMarkedManual:
+    """`PKG-FR-APT-MANUAL-MARK`: apt leaves an automatic package automatic when an install
+    changes its version, so the run marks it itself.
+    """
+
+    @staticmethod
+    def _run(*, mark: CommandResult, install: CommandResult, source_holds: str = "") -> tuple[AptSyncJob, MagicMock]:
+        """`pkg-a` and `pkg-b` approved; the target has `pkg-a` and `auto-dep` as automatic
+        dependencies, both of which `pkg-a`'s install moves to another version."""
+        installed = "pkg-a\tinstalled\nauto-dep\tinstalled\nmanual-x\tinstalled\n"
+        context, _source, target = make_context(
+            source_responses={
+                "apt-mark showmanual": CommandResult(0, "pkg-a\npkg-b\nmanual-x\n", ""),
+                "dpkg-query": CommandResult(0, "pkg-a\t2.0\npkg-b\t1.0\nmanual-x\t1.0\n", ""),
+                "apt-mark showhold": CommandResult(0, source_holds, ""),
+            },
+            target_responses={
+                "apt-mark showmanual": CommandResult(0, "manual-x\n", ""),
+                "db:Status-Status": CommandResult(0, installed, ""),
+                "dpkg-query": CommandResult(0, "manual-x\t1.0\n", ""),
+                "apt-cache policy": CommandResult(0, target_offers("pkg-a", "pkg-b"), ""),
+                f"{DRY_RUN_INSTALL} pkg-a": CommandResult(
+                    0, "Inst auto-dep [1.0] (2.0)\nInst pkg-a [1.0] (2.0)\n", ""
+                ),
+                f"{REAL_INSTALL} pkg-a": install,
+                "sudo apt-mark manual pkg-a": mark,
+            },
+        )
+        job = AptSyncJob(context)
+        install_reviewer(job, {"apt:package:pkg-a": Decision.APPLY, "apt:package:pkg-b": Decision.APPLY})
+        return job, target
+
+    @pytest.mark.asyncio
+    async def test_only_the_approved_package_is_marked_after_its_install(self) -> None:
+        """A83 — each approved package is marked right after its own install; the automatic
+        package the transaction also changes is never named in a marking."""
+        job, target = self._run(mark=CommandResult(0, "", ""), install=CommandResult(0, "", ""))
+
+        await job.execute()
+
+        assert [cmd for cmd in all_calls(target) if cmd in real_installs(target) or "sudo apt-mark" in cmd] == [
+            f"{REAL_INSTALL} pkg-a",
+            "sudo apt-mark manual pkg-a",
+            f"{REAL_INSTALL} pkg-b",
+            "sudo apt-mark manual pkg-b",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_failed_install_marks_nothing(self) -> None:
+        """A84 — an install apt fails leaves that package's mark alone."""
+        job, target = self._run(mark=CommandResult(0, "", ""), install=CommandResult(100, "", "E: broken"))
+
+        with pytest.raises(PackageItemFailures) as exc_info:
+            await job.execute()
+
+        assert [diff.item_id for diff, _ in exc_info.value.failures] == ["apt:package:pkg-a"]
+        assert [cmd for cmd in all_calls(target) if "sudo apt-mark" in cmd] == ["sudo apt-mark manual pkg-b"]
+
+    @pytest.mark.asyncio
+    async def test_a_failed_marking_fails_that_item_alone(self) -> None:
+        """A85 — a package that installed and could not be marked is that item's failure,
+        carrying apt's error; the next package converges, and the hold on it is registered
+        because the package it freezes is there."""
+        job, target = self._run(
+            mark=CommandResult(100, "", "E: Could not write extended_states"),
+            install=CommandResult(0, "", ""),
+            source_holds="pkg-a\n",
+        )
+
+        with pytest.raises(PackageItemFailures) as exc_info:
+            await job.execute()
+
+        [(diff, message)] = exc_info.value.failures
+        assert diff.item_id == "apt:package:pkg-a"
+        assert "could not be marked as manually installed" in message
+        assert "E: Could not write extended_states" in message
+        commands = all_calls(target)
+        assert "sudo apt-mark manual pkg-b" in commands
+        assert "sudo apt-mark hold pkg-a" in commands
+
+
 def _drifted_install_context(
     *, drifted: str, extra: dict[str, CommandResult] | None = None
 ) -> tuple[JobContext, MagicMock, MagicMock]:

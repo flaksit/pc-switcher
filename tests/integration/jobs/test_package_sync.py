@@ -165,6 +165,7 @@ from tests.integration.jobs.package_sync_scenario import (
     create_unowned_marker,
     create_versioned_unowned_marker,
     decision_file_exists,
+    dependency_subjects,
     dpkg_has,
     engage_system_refresh_hold,
     ensure_absent,
@@ -199,6 +200,7 @@ from tests.integration.jobs.package_sync_scenario import (
     publish_a_cascading_pair,
     publish_a_pinned_lower_version,
     publish_a_rival_candidate,
+    publish_versioned_dependencies,
     purge_local_deb,
     put_paths_back,
     read_apt_conf_file,
@@ -223,6 +225,7 @@ from tests.integration.jobs.package_sync_scenario import (
     undeclare_the_vendor_repository,
     unowned_item_id,
     version_snippet_body,
+    versions_and_manual_marks,
     witness_ran_on,
     write_apt_sync_config,
     write_package_sync_config,
@@ -434,6 +437,67 @@ class TestTheRehearsalSeesADowngrade:
             if repo_dir:
                 await remove_the_rival_candidate(pc2_executor, repo_dir, list_filename, pin_filename)
             await purge_local_deb(pc2_executor, name)
+
+
+class TestAnApprovedDependencyBecomesManual:
+    """`PKG-FR-APT-MANUAL-MARK` against the case apt itself gets wrong: installing by name a
+    package marked automatic, which another installed package depends on, changes its version
+    and leaves it automatic. Only real apt shows that, or that marking it is enough.
+    """
+
+    async def test_an_approved_automatic_package_is_manual_after_an_upgrade_or_a_downgrade(
+        self,
+        pc1_executor: BashLoginRemoteExecutor,
+        pc2_executor: BashLoginRemoteExecutor,
+        pc1_with_pcswitcher_mod: BashLoginRemoteExecutor,
+        pc2_with_pcswitcher: BashLoginRemoteExecutor,
+        reset_pcswitcher_state: None,
+    ) -> None:
+        """A83 — pc2 has two packages as another package's dependencies, one below and one
+        above pc1's version. One run with both approved leaves both at pc1's version and in
+        pc2's `apt-mark showmanual`. The dependency the upgrade takes along moves too and
+        stays automatic.
+        """
+        _ = (pc1_with_pcswitcher_mod, pc2_with_pcswitcher, reset_pcswitcher_state)
+
+        subjects = dependency_subjects()
+        up, down, aux, dependent = subjects.upgraded, subjects.downgraded, subjects.collateral, subjects.dependent
+        try:
+            _ = await finish_both(
+                publish_versioned_dependencies(pc1_executor, subjects, install=[up, down, dependent], automatic=[aux]),
+                publish_versioned_dependencies(
+                    pc2_executor,
+                    subjects,
+                    install=[f"{aux}=1.0", f"{up}=1.0", f"{down}=3.0", dependent],
+                    automatic=[aux, up, down],
+                ),
+            )
+            before = await versions_and_manual_marks(pc2_executor, [up, down, aux])
+            assert before == {up: ("1.0", False), down: ("3.0", False), aux: ("1.0", False)}, before
+
+            await write_apt_sync_config(pc1_executor)
+            decisions = {AptPackageItem(name=name, version="").item_id: Decision.APPLY for name in (up, down)}
+            result = await pc1_executor.run_command(
+                f"{SKIP_INSTALL_ON_TARGET} {automation_env_assignment_multi(decisions)}"
+                f" pc-switcher sync pc2 --yes --allow-first-sync",
+                timeout=600.0,
+                login_shell=True,
+            )
+            assert result.success, f"the sync failed.\nstdout: {result.stdout}\nstderr: {result.stderr}"
+
+            after = await versions_and_manual_marks(pc2_executor, [up, down, aux])
+            assert after == {up: ("2.0", True), down: ("2.0", True), aux: ("2.0", False)}, (
+                f"{after}\nstdout: {result.stdout}\nstderr: {result.stderr}"
+            )
+        finally:
+            await cleanup_in_parallel(
+                *(
+                    remove_the_rival_candidate(
+                        executor, subjects.repo_dir, subjects.list_filename, subjects.pin_filename
+                    )
+                    for executor in (pc1_executor, pc2_executor)
+                )
+            )
 
 
 class TestARunWithNobodyToAsk:
