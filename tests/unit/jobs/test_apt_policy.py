@@ -14,6 +14,12 @@ from pcswitcher.jobs.packages.apt_policy import (
     candidate_origins_by_package,
     installed_origins_by_package,
     normalise_repo_uri,
+    packages_no_repository_can_install,
+)
+from tests.unit.jobs.unreproducible_harness import (
+    POLICY_NEWER_THAN_REPO,
+    POLICY_OLDER_THAN_REPO,
+    POLICY_PHASED_UPDATE_LAGGARD,
 )
 
 # `firefox`, not installed: the archive's only candidate carries epoch 1, which is the fact
@@ -77,20 +83,34 @@ POLICY_NO_CANDIDATE = """docker.io:
         500 http://ftp.belnet.be/ubuntu noble/universe amd64 Packages
 """
 
-# COMPOSED, not measured: the development machine does not have Mozilla's repository, so
-# this is `firefox`'s real archive row (above, verbatim) with a vendor row added in the shape
-# `git`'s PPA row has, at the priority Mozilla's documented `preferences.d` pin gives it. It
-# is the source-side half of the defect `PKG-FR-APT-IDENTITY` closes: the vendor's copy is installed
-# here, and the archive's epoch-1 copy is what the target would install.
+# `firefox` from Mozilla's repository, pinned at 1000 by Mozilla's documented
+# `preferences.d` file. Verbatim, trimmed to the first three version rows. The four-character
+# priority is right-aligned one column further left than a three-character one, which a
+# fixed-indent reading took for a version row (#302). The source-side half of the defect
+# `PKG-FR-APT-IDENTITY` closes: the vendor's copy is installed here, and the archive's epoch-1
+# copy is what a target without the repository would install.
 POLICY_MOZILLA_FIREFOX_INSTALLED = """firefox:
-  Installed: 145.0
-  Candidate: 145.0
+  Installed: 159.0~build1
+  Candidate: 159.0~build1
   Version table:
- *** 145.0 1000
-        1000 https://packages.mozilla.org/apt mozilla/main amd64 Packages
-        100 /var/lib/dpkg/status
-     1:1snap1-0ubuntu5 500
+     1:1snap1-0ubuntu5 -1
         500 http://ftp.belnet.be/ubuntu noble/main amd64 Packages
+ *** 159.0~build1 1000
+       1000 https://packages.mozilla.org/apt mozilla/main amd64 Packages
+        100 /var/lib/dpkg/status
+     158.0.1~build1 1000
+       1000 https://packages.mozilla.org/apt mozilla/main amd64 Packages
+"""
+
+# COMPOSED, not measured: `git`'s verbatim PPA block with the PPA row's priority set to
+# -100, the other four-character priority shape. No machine here pins an origin below zero.
+POLICY_NEGATIVE_FOUR_CHARACTER_PRIORITY = """git:
+  Installed: 1:2.54.0-0ppa1~ubuntu24.04.1
+  Candidate: 1:2.54.0-0ppa1~ubuntu24.04.1
+  Version table:
+ *** 1:2.54.0-0ppa1~ubuntu24.04.1 500
+       -100 https://ppa.launchpadcontent.net/git-core/ppa/ubuntu noble/main amd64 Packages
+        100 /var/lib/dpkg/status
 """
 
 # `code`, installed from a downloaded `.deb`: dpkg's own status entry supplies the
@@ -174,6 +194,36 @@ class TestCandidateOrigins:
         assert result["docker.io"] == frozenset()
 
 
+class TestPackagesNoRepositoryCanInstall:
+    """The predicate both package jobs decide ownership with: has apt a repository it can
+    install this name from, whatever version either machine holds.
+    """
+
+    def test_an_installed_version_the_archive_superseded_is_apts_business(self) -> None:
+        """The #285 shape. `.17` is in no repository any more, but apt's candidate is the
+        `.18` the archive moved to — a phased update in progress, not a hand `.deb`.
+        """
+        assert packages_no_repository_can_install(POLICY_PHASED_UPDATE_LAGGARD, ["qemu-guest-agent"]) == frozenset()
+
+    def test_a_package_no_repository_carries_is_flagged(self) -> None:
+        """The hand `.deb`: apt's candidate is dpkg's own record of what is installed, which
+        is not a repository.
+        """
+        assert packages_no_repository_can_install(POLICY_HAND_DEB, ["code"]) == frozenset({"code"})
+
+    def test_a_name_pinned_out_of_every_repository_is_flagged(self) -> None:
+        """`Candidate: (none)`: apt has repository versions and will install none of them, so
+        no repository can put this package on the other machine either.
+        """
+        assert packages_no_repository_can_install(POLICY_NO_CANDIDATE, ["docker.io"]) == frozenset({"docker.io"})
+
+    def test_a_name_apt_printed_no_block_for_is_never_flagged(self) -> None:
+        """Absence is not evidence: one failed command must not declare a whole machine's
+        packages unreproducible.
+        """
+        assert packages_no_repository_can_install(POLICY_HAND_DEB, ["code", "gh"]) == frozenset({"code"})
+
+
 class TestInstalledOriginsUnderTheSharedWalk:
     """The installed-row answers that must not move now that both parsers share one walk."""
 
@@ -188,6 +238,19 @@ class TestInstalledOriginsUnderTheSharedWalk:
     def test_an_uninstalled_package_reaches_an_empty_installed_set(self) -> None:
         assert installed_origins_by_package(POLICY_ARCHIVE_CANDIDATE_UNINSTALLED)["firefox"] == frozenset()
 
+    def test_an_installed_version_the_repository_dropped_falls_back_to_the_candidates_origins(self) -> None:
+        """G221 — Google's repository keeps only its latest build, so the installed row names
+        only dpkg; the package is still tracked from that repository."""
+        assert installed_origins_by_package(POLICY_OLDER_THAN_REPO)["google-chrome-stable"] == frozenset(
+            {"https://dl.google.com/linux/chrome-stable/deb"}
+        )
+        assert packages_no_repository_can_install(POLICY_OLDER_THAN_REPO, ["google-chrome-stable"]) == frozenset()
+
+    def test_a_hand_deb_is_its_own_candidate_so_the_fallback_finds_no_repository(self) -> None:
+        """A hand-installed `.deb`, and one newer than the repository: each is its own candidate."""
+        assert installed_origins_by_package(POLICY_HAND_DEB)["code"] == frozenset()
+        assert packages_no_repository_can_install(POLICY_NEWER_THAN_REPO, ["mytool"]) == frozenset({"mytool"})
+
     def test_a_pinned_out_package_still_reports_its_installed_origins(self) -> None:
         """`Candidate: (none)` says nothing about where the installed copy came from."""
         assert installed_origins_by_package(POLICY_NO_CANDIDATE)["docker.io"] == frozenset(
@@ -196,6 +259,30 @@ class TestInstalledOriginsUnderTheSharedWalk:
                 "http://ftp.belnet.be/ubuntu",
                 "http://security.ubuntu.com/ubuntu",
             }
+        )
+
+
+class TestFourCharacterPriorities:
+    """#302: apt right-aligns an origin row's priority, so `1000` and `-100` are indented one
+    column less than `500`. The row is still an origin row."""
+
+    def test_a_1000_pinned_vendor_is_the_installed_origin(self) -> None:
+        assert installed_origins_by_package(POLICY_MOZILLA_FIREFOX_INSTALLED)["firefox"] == frozenset(
+            {"https://packages.mozilla.org/apt"}
+        )
+
+    def test_a_1000_pinned_vendor_is_the_candidate_origin(self) -> None:
+        assert candidate_origins_by_package(POLICY_MOZILLA_FIREFOX_INSTALLED)["firefox"] == frozenset(
+            {"https://packages.mozilla.org/apt"}
+        )
+
+    def test_a_1000_pinned_vendor_package_is_not_a_hand_installed_deb(self) -> None:
+        """The reported symptom: `manual_deb_sync` listed Mozilla's `firefox`."""
+        assert packages_no_repository_can_install(POLICY_MOZILLA_FIREFOX_INSTALLED, ["firefox"]) == frozenset()
+
+    def test_a_negative_four_character_priority_is_still_an_origin(self) -> None:
+        assert installed_origins_by_package(POLICY_NEGATIVE_FOUR_CHARACTER_PRIORITY)["git"] == frozenset(
+            {"https://ppa.launchpadcontent.net/git-core/ppa/ubuntu"}
         )
 
 

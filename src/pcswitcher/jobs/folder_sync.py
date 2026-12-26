@@ -16,7 +16,7 @@ import getpass
 import os
 import re
 import shlex
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar, override
@@ -28,12 +28,14 @@ from pcswitcher.jobs.packages.state import DECISION_FILE_GLOB_RELPATH, SNIPPET_R
 from pcswitcher.jobs.snap_sync import snap_sync_exclude_paths, target_snap_revisions
 from pcswitcher.jobs.vscode_state_sync import vscode_state_exclude_paths
 from pcswitcher.models import (
+    CommandResult,
     ConfigError,
     FirstSyncScope,
     Host,
     JobSkipped,
     LogLevel,
     ProgressUpdate,
+    RunPause,
     ValidationError,
 )
 from pcswitcher.sudoers import passwordless_sudo_hint
@@ -66,6 +68,16 @@ from pcswitcher.sudoers import passwordless_sudo_hint
 # percentage derived from it may reach the bar.  `--no-inc-recursive` (see
 # `_build_rsync_cmd`) means ir-chk should never appear at all; `_stream_rsync` keeps a
 # degraded scanned-count path for it regardless.
+# rsync's exit code for "some files vanished before they could be transferred", and the two
+# stderr lines it writes for it: one per file, then a summary (`_vanished_files_only`).
+_RSYNC_EXIT_VANISHED = 24
+_RSYNC_VANISHED_RE = re.compile(r'^file has vanished: "(?P<path>.*)"$')
+_RSYNC_VANISHED_SUMMARY_RE = re.compile(
+    r"^rsync warning: some files vanished before they could be transferred \(code 24\)"
+)
+# How many vanished files the WARNING names; every one is logged at FULL.
+_VANISHED_NAMED = 5
+
 _PROGRESS2_RE = re.compile(r"(\d+[\d,.]*[KMGT]?)\s+(\d+)%\s+\S+\s+\S+\s+\(xfr#(\d+),\s*(ir|to)-chk=(\d+)/(\d+)\)")
 
 # How a folder's rsync work is split (see `execute`).  In the steady state one pass
@@ -196,6 +208,7 @@ class FolderSyncJob(SyncJob):
     """
 
     name: ClassVar[str] = "folder_sync"
+    display_name: ClassVar[str] = "Folder sync"
 
     CONFIG_SCHEMA: ClassVar[dict[str, Any]] = {
         "type": "object",
@@ -305,9 +318,25 @@ class FolderSyncJob(SyncJob):
             return None
         return FirstSyncScope(
             job_name=cls.name,
+            job_display_name=cls.display_name,
             scope_items=paths,
             mechanism="rsync --delete",
         )
+
+    @classmethod
+    @override
+    def declare_run_pauses(cls) -> frozenset[RunPause]:
+        """This job's snap data boundary rests on revisions holding still, whatever else ran.
+
+        `~/snap/<app>/<revision>` is mirrored only for revisions the TARGET holds, and that
+        set is read once per run (`target_snap_revisions`) while the source's `~/snap` is
+        re-walked on every pass. An auto-refresh moving either machine mid-run therefore
+        mirrors a directory against the wrong revision. Deliberately not conditional on
+        `snap_sync` being enabled, for the same reason the exclusion group itself is not:
+        the boundary follows what the target's snapd holds, not whether the job that
+        converges it ran.
+        """
+        return frozenset({RunPause.SNAPD_AUTOREFRESH})
 
     async def validate(self) -> list[ValidationError]:
         """Validate system state before executing the folder sync.
@@ -875,7 +904,7 @@ class FolderSyncJob(SyncJob):
                     #   > sent to remote   < received from remote   * special message
                     #   . attribute-only   c created (dir/symlink/device)   h hard link (IN-03)
                     # Full itemize-code reference: docs/reading-sync-logs.md
-                    self._log(Host.SOURCE, LogLevel.FULL, f"{folder.path}: {line}")
+                    self._log(LogLevel.FULL, f"{folder.path}: {line}", host=Host.SOURCE)
                     if line.startswith("*deleting"):
                         files_deleted += 1
 
@@ -883,11 +912,26 @@ class FolderSyncJob(SyncJob):
         if buf:
             line = buf.decode(errors="replace").strip()
             if line and line[0] in (">", "<", "*", ".", "c", "h"):
-                self._log(Host.SOURCE, LogLevel.FULL, f"{folder.path}: {line}")
+                self._log(LogLevel.FULL, f"{folder.path}: {line}", host=Host.SOURCE)
                 if line.startswith("*deleting"):
                     files_deleted += 1
 
         return files_xfr, bytes_xfr, files_deleted
+
+    def _log_vanished(self, folder: FolderEntry, vanished: Sequence[str]) -> None:
+        """A WARNING for files deleted on the source while the pass ran, naming a few, and a
+        FULL line per file: the pass is otherwise complete, and the next sync settles them
+        either way — a file that is still gone is deleted on the target then."""
+        shown = ", ".join(vanished[:_VANISHED_NAMED])
+        more = f" and {len(vanished) - _VANISHED_NAMED:,} more" if len(vanished) > _VANISHED_NAMED else ""
+        self._log(
+            LogLevel.WARNING,
+            f"{folder.path}: {len(vanished):,} file(s) disappeared while being synced and were skipped "
+            f"(something deleted them during the sync): {shown}{more}. The next sync settles them.",
+            host=Host.SOURCE,
+        )
+        for path in vanished:
+            self._log(LogLevel.FULL, f"{folder.path}: vanished during sync: {path}", host=Host.SOURCE)
 
     def _pass_mutates(self, folder: FolderEntry, label: str) -> str | None:
         """What this pass changes, for `--confirm-each-command`.  None in dry-run: a
@@ -916,12 +960,15 @@ class FolderSyncJob(SyncJob):
             proc.read_stdout_chunks(), folder, label
         )
         result = await proc.wait_result()
-        if result.exit_code != 0:
+        vanished = _vanished_files_only(result) if result.exit_code == _RSYNC_EXIT_VANISHED else None
+        if vanished is not None:
+            self._log_vanished(folder, vanished)
+        elif result.exit_code != 0:
             self._log(
-                Host.SOURCE,
                 LogLevel.CRITICAL,
                 f"rsync failed for {folder.path!r}: {result.stderr.strip()}",
                 exit_code=result.exit_code,
+                host=Host.SOURCE,
             )
             raise RuntimeError(f"rsync failed for {folder.path!r} with exit code {result.exit_code}")
         # A pass with nothing to transfer (steady state, or any dry-run) races through
@@ -976,10 +1023,10 @@ class FolderSyncJob(SyncJob):
         for folder in folders:
             prefix = "[dry-run] " if self.context.dry_run else ""
             self._log(
-                Host.SOURCE,
                 LogLevel.INFO,
                 f"{prefix}Syncing {folder.path!r} → {self.context.target_hostname!r}",
                 session_id=self.context.session_id,
+                host=Host.SOURCE,
             )
 
             copy_files = 0
@@ -987,9 +1034,9 @@ class FolderSyncJob(SyncJob):
             split = not self.context.dry_run and await self._needs_copy_pass(folder)
             if split:
                 self._log(
-                    Host.SOURCE,
                     LogLevel.FULL,
                     f"Copy pass for {folder.path!r} (no-delete), to place per-directory filter files",
+                    host=Host.SOURCE,
                 )
                 copy_files, copy_bytes, _ = await self._run_rsync_pass(
                     self._build_rsync_cmd(folder, dry_run=False, delete=False, target_snap_revisions=snap_revisions),
@@ -1012,19 +1059,39 @@ class FolderSyncJob(SyncJob):
             # Per-folder summary (ADR-013). Human-readable size at INFO; exact byte
             # count kept at DEBUG for precise diagnostics (#189).
             self._log(
-                Host.SOURCE,
                 LogLevel.INFO,
                 f"{prefix}Completed sync of {folder.path!r}: "
                 f"{files_transferred} files transferred, "
                 f"{format_bytes(bytes_transferred)}, "
                 f"{files_deleted} deletions",
+                host=Host.SOURCE,
             )
             self._log(
-                Host.SOURCE,
                 LogLevel.DEBUG,
                 f"{prefix}Transferred {bytes_transferred} bytes for {folder.path!r}",
+                host=Host.SOURCE,
             )
 
         # No job-level completion update: every pass already closes its own bar at 100%
         # (`_run_rsync_pass`), and an unlabelled one here would only strip the folder
         # and pass name off the finished bar.
+
+
+def _vanished_files_only(result: CommandResult) -> list[str] | None:
+    """The files rsync reported as vanished, when that is ALL its stderr says; otherwise None.
+
+    Exit 24 means "some source files vanished before they could be transferred" — deleted
+    on the source between the file list and the transfer, which is not a failure of the
+    sync. Any other stderr line still fails the pass: it is a problem of its own, whatever
+    exit code rsync chose to report.
+    """
+    vanished: list[str] = []
+    for line in result.stderr.splitlines():
+        stripped = line.strip()
+        if not stripped or _RSYNC_VANISHED_SUMMARY_RE.match(stripped):
+            continue
+        match = _RSYNC_VANISHED_RE.match(stripped)
+        if match is None:
+            return None
+        vanished.append(match.group("path"))
+    return vanished

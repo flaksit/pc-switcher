@@ -35,7 +35,8 @@ from pcswitcher.executor import Executor
 from pcswitcher.jobs.packages.probes import ProbeFailed, require_answer
 from pcswitcher.jobs.packages.state import DecisionEntry, SnippetRegistry
 from pcswitcher.jobs.packages.unreproducible import UnreproducibleItem, UnreproducibleSyncJob, lines_of
-from pcswitcher.models import FirstSyncScope, Host, ValidationError
+from pcswitcher.models import FirstSyncScope, Host, RunPause, ValidationError
+from pcswitcher.sudoers import passwordless_sudo_hint
 
 __all__ = ["ManualInstallsSyncJob"]
 
@@ -43,6 +44,13 @@ __all__ = ["ManualInstallsSyncJob"]
 # that belongs to it. Named once: detection and the mark reconciliation key on the same
 # string, and the file this job shares with nobody still holds another job's ids.
 _ORIGIN = "unowned-path"
+
+# Every filesystem read this job composes goes through sudo, on both machines: an install
+# script may leave a root-only directory (containerd's `/opt/containerd` is
+# `drwx--x--x root`) that an unprivileged `find` cannot list and under which an
+# unprivileged `test -e` cannot see. Only the binary itself is elevated — the loops around
+# it stay in the user's shell, so the grant stays scoped to these binaries, not to a shell.
+_SUDO_COMMANDS = ("/usr/bin/find", "/usr/bin/test")
 
 # The bounded unowned-install scan (`PKG-FR-MANUAL-SCOPE`): `/opt`, every entry directly
 # under `/usr/local`, and the entries of the five `/usr/local` subdirectories software
@@ -55,6 +63,7 @@ _ORIGIN = "unowned-path"
 # there arrives with an application this scan finds elsewhere, so scanning them would raise
 # a second finding for software already named once — and `man` is a symlink to `share/man`,
 # which a scan that followed it would walk twice.
+
 _UNOWNED_SCAN_ROOTS = (
     "/opt",
     "/usr/local",
@@ -164,7 +173,10 @@ class ManualInstallsSyncJob(UnreproducibleSyncJob):
     """
 
     name: ClassVar[str] = "manual_installs_sync"
+    display_name: ClassVar[str] = "Manually installed apps"
     manager_id: ClassVar[str] = "manual"
+    item_noun: ClassVar[str] = "manually installed app"
+    item_noun_plural: ClassVar[str] = "manually installed apps"
 
     # No configurable properties: mirrors AptSyncJob's empty schema — only the enable flag
     # in sync_jobs is needed. A job earns a config SECTION only when it has a real key, so there
@@ -248,7 +260,7 @@ class ManualInstallsSyncJob(UnreproducibleSyncJob):
         # trace and the `--confirm-each-command` gate.
         command = (
             f'for root in {quoted_roots}; do [ -d "$root" ] || continue; '
-            "find \"$root\" -mindepth 1 -maxdepth 1 -printf '%y\\t%p\\n' || exit 1; done"
+            "sudo find \"$root\" -mindepth 1 -maxdepth 1 -printf '%y\\t%p\\n' || exit 1; done"
         )
         listing = await executor.run_command(command)
         require_answer(command, listing, machine)
@@ -291,7 +303,7 @@ class ManualInstallsSyncJob(UnreproducibleSyncJob):
             return dict(unowned)
 
         quoted = " ".join(shlex.quote(path) for path in opt_directories)
-        command = f"find {quoted} -mindepth 1 -maxdepth 1 -printf '%y\\t%p\\n'"
+        command = f"sudo find {quoted} -mindepth 1 -maxdepth 1 -printf '%y\\t%p\\n'"
         listing = await executor.run_command(command)
         # No `answers=` guard: every one of these directories may legitimately be empty, and
         # an empty answer is ordinary data (ADR-022).
@@ -377,7 +389,7 @@ class ManualInstallsSyncJob(UnreproducibleSyncJob):
         # directory's outcome is on stdout, and a shell that could not run at all still
         # fails the command itself, which is what `require_answer` reads.
         command = (
-            f'for dir in {quoted}; do if found=$(find "$dir" ! -type d -print -quit); '
+            f'for dir in {quoted}; do if found=$(sudo find "$dir" ! -type d -print -quit); '
             'then [ -n "$found" ] && echo "$dir"; else echo "$dir"; fi; done; exit 0'
         )
         result = await executor.run_command(command)
@@ -443,12 +455,13 @@ class ManualInstallsSyncJob(UnreproducibleSyncJob):
         The scan names a path; the snippet that created it will usually also have dropped a
         `.desktop` file, a symlink in `/usr/local/bin` or a systemd unit somewhere this scan
         never looks. Deleting the path leaves those behind, and the user is the only one who
-        can know where they are — pc-switcher records nothing about what a snippet put where.
+        can know where they are — pc-switcher records nothing about what a snippet put where,
+        so the warning ends in what to do rather than in what the tool cannot see.
         """
         return (
-            f"Only the path itself is deleted on {self.machines.target}. Whatever installed it may also have "
-            "left a launcher, a symlink or a service unit outside these directories, and nothing here knows "
-            "where; those stay."
+            f"Only the path itself is deleted from {self.machines.target}. There may be config or files in "
+            "other folders, like a launcher, a symlink or a service unit outside these folders. Remove them "
+            "manually."
         )
 
     @override
@@ -489,9 +502,16 @@ class ManualInstallsSyncJob(UnreproducibleSyncJob):
         about the shell rather than about the paths, and `require_answer` can guard it. That
         matters here: silence read as data would say every marked path is gone and drop every
         mark this job holds.
+
+        `sudo test -e` (`_SUDO_COMMANDS`) exits 1 both for a missing path and for a sudo that
+        refused, so `sudo test -d /` runs first as a witness: `/` exists on every machine,
+        and its failing exits the whole command instead of reading as "every path is gone".
         """
         listing = " ".join(shlex.quote(path) for path in sorted(paths))
-        command = f'for p in {listing}; do if test -e "$p"; then printf "%s\\n" "$p"; fi; done'
+        command = (
+            f"sudo test -d / || exit 1; "
+            f'for p in {listing}; do if sudo test -e "$p"; then printf "%s\\n" "$p"; fi; done'
+        )
         result = await executor.run_command(command)
         require_answer(command, result, machine)
         return frozenset(lines_of(result.stdout))
@@ -500,13 +520,15 @@ class ManualInstallsSyncJob(UnreproducibleSyncJob):
     async def validate(self) -> list[ValidationError]:
         """The commands this job's own detection runs: `dpkg` on the source, and `dpkg` on
         the target, which is read too for what it already holds and for the paths the source
-        has dropped (`PKG-FR-MANUAL-DIFF`, `PKG-FR-MANUAL-REMOVE`). Both machines are only
-        ever read for detection, so no sudo is needed for it. A snippet's own sudo needs are
-        unpredictable (an opaque blob, `PKG-FR-SNIPPET-VERBATIM`), so this job does NOT pre-validate target sudo;
-        a snippet that needs it and lacks it fails as a per-item converge failure (`PKG-FR-OUTCOME-FAILED`),
-        reported like any other. An approved `rm --recursive --force` under `/opt` needs it
-        too and is treated the same way: a run that approves no removal needs no privilege at
-        all, and demanding it up front would refuse the job to every user who only installs.
+        has dropped (`PKG-FR-MANUAL-DIFF`, `PKG-FR-MANUAL-REMOVE`); and passwordless sudo on
+        both, because every filesystem read runs under sudo (`_SUDO_COMMANDS`).
+        Without it every listing fails mid-run instead of here. A snippet's own sudo needs are
+        unpredictable (an opaque blob, `PKG-FR-SNIPPET-VERBATIM`) and are not checked: a
+        snippet that lacks a grant fails as a per-item converge failure (`PKG-FR-OUTCOME-FAILED`),
+        reported like any other, as does an approved `rm --recursive --force` under `/opt`.
+        The grant for the apt-timer pause this job declares (`declare_run_pauses`) is not this
+        job's to check either: its commands are the orchestrator's, which probes every declared
+        pause's grant once for the run.
 
         Sequential checks appending to `errors`, never raising mid-validate (matches
         `AptSyncJob.validate()`'s shape).
@@ -529,6 +551,28 @@ class ManualInstallsSyncJob(UnreproducibleSyncJob):
                 )
             )
 
+        source_sudo_check = await self.source.run_command("sudo --non-interactive true")
+        if not source_sudo_check.success:
+            errors.append(
+                self._validation_error(
+                    Host.SOURCE,
+                    "passwordless sudo is not available on source "
+                    "(required to read /opt and /usr/local, including root-only directories).\n"
+                    + passwordless_sudo_hint(_SUDO_COMMANDS),
+                )
+            )
+
+        target_sudo_check = await self.target.run_command("sudo --non-interactive true")
+        if not target_sudo_check.success:
+            errors.append(
+                self._validation_error(
+                    Host.TARGET,
+                    "passwordless sudo is not available on target "
+                    "(required to read /opt and /usr/local, including root-only directories).\n"
+                    + passwordless_sudo_hint(_SUDO_COMMANDS, user=self.context.target_username),
+                )
+            )
+
         return errors
 
     @classmethod
@@ -539,9 +583,18 @@ class ManualInstallsSyncJob(UnreproducibleSyncJob):
         the source has dropped."""
         return FirstSyncScope(
             job_name=cls.name,
+            job_display_name=cls.display_name,
             scope_items=[
                 "unowned installs under /usr/local and /opt (via recorded install snippets)",
                 "unowned paths under /usr/local and /opt the source no longer has (rm --recursive --force)",
             ],
             mechanism="replay install snippet or delete the path, per item, after review",
         )
+
+    @classmethod
+    @override
+    def declare_run_pauses(cls) -> frozenset[RunPause]:
+        """A hand-authored install snippet is free to call `apt-get` or `dpkg` — the
+        authoring screen suggests exactly that — so it contends for the dpkg frontend lock
+        Ubuntu's own updater takes, whether or not `apt_sync` is enabled."""
+        return frozenset({RunPause.APT_UPDATE_TIMERS})

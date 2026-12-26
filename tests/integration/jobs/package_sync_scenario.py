@@ -14,6 +14,7 @@ claims. The apt subjects it names (`FIXTURE_APT_SUBJECTS`) are handed out by the
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import re
 import shlex
@@ -25,7 +26,9 @@ from uuid import uuid4
 
 from pcswitcher.executor import BashLoginRemoteExecutor
 from pcswitcher.jobs.apt_sync.items import AptPackageItem, collateral_item_id
+from pcswitcher.jobs.base import Job
 from pcswitcher.jobs.flatpak_sync import FlatpakItem
+from pcswitcher.jobs.packages.items import carries_version_body
 from pcswitcher.jobs.packages.review import PACKAGE_REVIEW_AUTOMATION_ENV, Decision
 from pcswitcher.jobs.packages.state import (
     DECISION_FILE_RELPATH_TEMPLATE,
@@ -33,6 +36,7 @@ from pcswitcher.jobs.packages.state import (
     DecisionFile,
     Snippet,
     SnippetRegistry,
+    VersionedSnippet,
 )
 from pcswitcher.jobs.packages.unreproducible import UnreproducibleItem
 from pcswitcher.models import CommandResult
@@ -107,15 +111,32 @@ def collapse_run_output(text: str) -> str:
 
 
 # The end-of-run block's header, and one row of it: the indent and glyph
-# `orchestrator._JOB_OUTCOME_MARKS` prints, then the job name, then the status word.
-# Restated here rather than imported so a change to either the glyphs or the status
+# `orchestrator._JOB_OUTCOME_MARKS` prints, then the job's display name, then the status
+# word. Restated here rather than imported so a change to either the glyphs or the status
 # vocabulary fails these tests instead of travelling silently into them.
+#
+# The name is matched non-greedily rather than as one token: the block prints
+# `display_name` (`CORE-FR-JOB-DISPLAY-NAME`), which is prose and holds spaces.
 JOB_OUTCOME_HEADER = "Job outcomes:"
-JOB_OUTCOME_ROW = re.compile(r"^\s*[✔⏭✖]\s+(\S+)\s+(success|skipped|failed)(?:\s|$)")
+JOB_OUTCOME_ROW = re.compile(r"^\s*[✔⏭✖]\s+(.+?)\s+(success|skipped|failed)(?:\s|$)")
+
+
+def job_display_name(job_name: str) -> str:
+    """The wording the outcome block prints for a `sync_jobs` key.
+
+    The block names a job the way a user would, so a test keyed on the config key needs the
+    translation. Read off the class rather than tabulated here, so improving a job's wording
+    never leaves a stale table behind.
+    """
+    module = importlib.import_module(f"pcswitcher.jobs.{job_name}")
+    for attr in vars(module).values():
+        if isinstance(attr, type) and issubclass(attr, Job) and getattr(attr, "name", None) == job_name:
+            return attr.display_name
+    raise AssertionError(f"no Job class named {job_name!r} in pcswitcher.jobs.{job_name}")
 
 
 def job_outcome_statuses(run_output: str) -> dict[str, str]:
-    """Job name -> status word, read off the run's end-of-run `Job outcomes:` block.
+    """Job display name -> status word, read off the run's end-of-run `Job outcomes:` block.
 
     Read from the RAW output rather than through `collapse_run_output`: the block is one
     row per LINE, and collapsing the whole run to a single line would let a job name meet
@@ -504,19 +525,32 @@ async def author_snippet(
     per-entry capture prompt entirely -- the test does not depend on that UI path, only on
     the registry's own read/write contract (`package_state.py`).
 
+    The entry type follows `item_id`: an unowned path gets `version_body`, and the three
+    kinds a package manager reports the version of get none, whatever was passed.
+
     `version_body` defaults to a constant, so a scenario that is not about drift reports the
     same version on both machines and produces no update item.
     """
-    await SnippetRegistry(executor).add(
-        Snippet(
+    authored_at = datetime.now(UTC).isoformat()
+    entry = (
+        VersionedSnippet(
             item_id=item_id,
             label=label,
             install_body=body,
             version_body=version_body,
-            authored_at=datetime.now(UTC).isoformat(),
+            authored_at=authored_at,
+            authored_on="integration-test",
+        )
+        if carries_version_body(item_id)
+        else Snippet(
+            item_id=item_id,
+            label=label,
+            install_body=body,
+            authored_at=authored_at,
             authored_on="integration-test",
         )
     )
+    await SnippetRegistry(executor).add(entry)
 
 
 # -- snap helpers: name/revision parsing, independent of snap_sync's private parser --
@@ -1893,7 +1927,7 @@ async def install_from_the_vendor_repository(executor: BashLoginRemoteExecutor) 
     assert updated.success, f"apt-get update failed after adding {VENDOR_REPO_URI}: {updated.stderr}"
 
     installed = await executor.run_command(
-        f"sudo DEBIAN_FRONTEND=noninteractive apt-get install --assume-yes --no-install-recommends "
+        f"sudo DEBIAN_FRONTEND=noninteractive apt-get install --assume-yes --allow-downgrades --no-install-recommends "
         f"{shlex.quote(VENDOR_PACKAGE)}",
         login_shell=False,
         timeout=300.0,
@@ -1995,6 +2029,49 @@ async def remove_the_rival_candidate(
         login_shell=False,
         timeout=60.0,
     )
+
+
+async def publish_a_pinned_lower_version(executor: BashLoginRemoteExecutor, name: str) -> tuple[str, str, str]:
+    """On `executor`: publish `name` at `SYNTHETIC_PACKAGE_VERSION` in a flat `file:`
+    repository and pin that version at 1000, so apt's candidate sits BELOW the version
+    `install_local_deb` put there and installing `name` is a downgrade. Returns
+    `(repo_dir, list_filename, pin_filename)`, undone by `remove_the_rival_candidate`.
+
+    The shape of a target switching Ubuntu's snap-transitional `firefox` (epoch `1:`) to
+    Mozilla's pinned build. A 1000 pin is the only priority that makes apt's candidate a
+    lower version than the installed one.
+    """
+    uniq = uuid4().hex[:12]
+    repo_dir = f"/opt/pcswitcher-it-lower-{uniq}"
+    list_filename = f"pcswitcher-it-lower-{uniq}.list"
+    pin_filename = f"pcswitcher-it-lower-{uniq}"
+    control = synthetic_control(name)
+    pin_body = f"Package: {name}\nPin: version {SYNTHETIC_PACKAGE_VERSION}\nPin-Priority: 1000\n"
+
+    build = "\n".join(
+        (
+            "set -euo pipefail",
+            "work=$(mktemp --directory)",
+            f'mkdir --parents "$work/{name}/DEBIAN"',
+            f'printf %s {shlex.quote(control)} > "$work/{name}/DEBIAN/control"',
+            f'dpkg-deb --build "$work/{name}" "$work/{name}.deb" > /dev/null',
+            f"sudo mkdir --parents {shlex.quote(repo_dir)}",
+            f'sudo cp "$work/{name}.deb" {shlex.quote(repo_dir)}/',
+            "{",
+            *packages_index_stanza(name, control),
+            f"}} | sudo tee {shlex.quote(f'{repo_dir}/Packages')} > /dev/null",
+            f"printf '%s\\n' {shlex.quote(f'deb [trusted=yes] file:{repo_dir} ./')}"
+            f" | sudo tee {shlex.quote(f'{APT_SOURCES_DIR}/{list_filename}')} > /dev/null",
+            f"printf %s {shlex.quote(pin_body)}"
+            f" | sudo tee {shlex.quote(f'{APT_PREFERENCES_DIR}/{pin_filename}')} > /dev/null",
+        )
+    )
+    built = await executor.run_command(build, login_shell=False, timeout=60.0)
+    assert built.success, f"Failed to publish the pinned lower version of {name}: {built.stderr}"
+
+    updated = await apt_get_update_for(executor, f"{APT_SOURCES_DIR}/{list_filename}")
+    assert updated.success, f"apt-get update failed after adding {repo_dir}: {updated.stderr}"
+    return repo_dir, list_filename, pin_filename
 
 
 # The two files `PKG-FR-DISTRO-FILES` gates on the target's Ubuntu Pro attachment, with the real
