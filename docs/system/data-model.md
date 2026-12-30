@@ -227,6 +227,7 @@ Every item class computes a stable `item_id` string rather than reusing the mana
 | apt metadata refresh | `apt:metadata-refresh` | not an item at all — the one synthetic `apt-get update` diff a run inserts when any repository-group item was approved. Carries `ItemClass.APT_SOURCE` so it sorts with that group, and is excluded from group membership by item_id, never by class |
 | `SnapItem` | `snap:<name>` | — (channel, revision, hold state and confinement are fields, not part of identity) |
 | snap hold | `snap:hold:<name>` | — . The identity first exists on the `ItemDiff`, not on a captured item |
+| snapd refresh setting | `snap-refresh:<option>` | — . One per `refresh.*` system option; derived, never reviewed |
 | `FlatpakItem` (ref) | `flatpak:ref:<scope>:<application>/<arch>/<branch>` | `scope`: `user` or `system`, and the ref's own arch and branch — the same application in both scopes, or on two branches in one scope, is two distinct items. Origin is deliberately excluded: `flatpak install <other remote> <ref>` on an already-installed ref refuses, so the install half of an origin "move" could never run |
 | `FlatpakRemoteItem` | `flatpak:remote:<scope>:<name>` | `scope` — `flathub` commonly exists in both scopes with an identical URL but needs independent provisioning. Never reviewed: captured state only, derived in every direction |
 | flatpak remote conflict | `flatpak:conflict:<scope>:<name>` | not an item at all — a two-answer review entry for a derived repoint that would move a machine-specific ref's origin |
@@ -243,8 +244,8 @@ All item classes flow through one shared diff result shape:
 @dataclass(frozen=True)
 class ItemDiff:
     item_class: ItemClass     # APT_PACKAGE, APT_SOURCE, APT_PIN, APT_CONFIG, APT_HOLD,
-                              # SNAP, SNAP_CHANNEL, SNAP_HOLD, FLATPAK_REF,
-                              # FLATPAK_REMOTE, FLATPAK_MASK, UNREPRODUCIBLE
+                              # SNAP, SNAP_CHANNEL, SNAP_HOLD, SNAP_REFRESH_SETTING,
+                              # FLATPAK_REF, FLATPAK_REMOTE, FLATPAK_MASK, UNREPRODUCIBLE
     diff_class: DiffClass     # MISSING_ON_TARGET, EXTRA_ON_TARGET, VERSION_MISMATCH,
                               # REPO_UNAVAILABLE, ORIGIN_MISMATCH, UNREPRODUCIBLE
     action: DiffAction        # INSTALL, REMOVE, CHANGE, REPORT_ONLY

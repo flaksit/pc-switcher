@@ -459,6 +459,8 @@ class Orchestrator:
         self._snap_hold_prior_target: str | None = None
         self._snap_hold_readable_source = False
         self._snap_hold_readable_target = False
+        # True once snap_sync has replaced the prior value above with the source's hold.
+        self._snap_hold_target_adopted = False
 
         # apt update-timer suspension state (#248). Engaged only when apt_sync is enabled on
         # a non-dry-run. Each tuple holds the timers actually stopped on that host, which is
@@ -509,6 +511,7 @@ class Orchestrator:
             # The full sync_jobs enablement map, not just this job's own section — see
             # JobContext.enabled_sync_jobs docstring.
             enabled_sync_jobs=dict(self._config.sync_jobs),
+            adopt_target_snap_hold=self._adopt_target_snap_hold,
         )
 
     def _log_sync_outcome(self, session: SyncSession) -> None:
@@ -1900,8 +1903,23 @@ class Orchestrator:
             )
             await self._apply_snap_hold(host, prior)
 
-    async def _restore_snap_hold(self, host: Host, prior: str | None, *, readable: bool) -> None:
+    def _adopt_target_snap_hold(self, value: str | None) -> None:
+        """End the target's pause on the source's `refresh.hold` instead of its own prior one.
+
+        `snap_sync` decides this (`PKG-FR-SNAP-REFRESH-SETTINGS`) and calls it through
+        `JobContext`; writing the option stays here because the pause occupies it until
+        `_restore_snap_autorefresh` runs.
+        """
+        self._snap_hold_prior_target = value
+        self._snap_hold_target_adopted = True
+
+    async def _restore_snap_hold(
+        self, host: Host, prior: str | None, *, readable: bool, adopted: bool = False
+    ) -> None:
         """Restore `host`'s `refresh.hold` to its pre-sync value, or unset it (best-effort).
+
+        `adopted` says `prior` is the source's hold rather than this machine's own
+        (`_adopt_target_snap_hold`), which only changes what the confirmation says.
 
         When a prior hold was captured it is written back verbatim (an RFC3339 timestamp or
         `forever`); when there was none, `refresh.hold` is set empty, which snapd treats as
@@ -1924,7 +1942,11 @@ class Orchestrator:
         """
         if prior is not None:
             cmd = f"sudo snap set system refresh.hold={shlex.quote(prior)}"
-            description = f"restore this machine's own snapd refresh.hold ({prior}), which this run overwrote"
+            description = (
+                f"set the snapd refresh.hold {self._source_hostname} has ({prior})"
+                if adopted
+                else f"restore this machine's own snapd refresh.hold ({prior}), which this run overwrote"
+            )
         elif not readable:
             self._logger.warning(
                 "Leaving snapd refresh.hold alone on %s: its pre-sync value could not be read, so this run "
@@ -1935,7 +1957,11 @@ class Orchestrator:
             return
         else:
             cmd = 'sudo snap set system refresh.hold=""'
-            description = "clear the snapd refresh.hold this run set"
+            description = (
+                f"clear the snapd refresh.hold, as {self._source_hostname} has none"
+                if adopted
+                else "clear the snapd refresh.hold this run set"
+            )
         # Reached only on a machine whose policy this run could read, and so could pause: the
         # unreadable branch above returns. Announced because a user told their update policy
         # was changed wants to be told it was put back (#292); the value being written back
@@ -1979,7 +2005,10 @@ class Orchestrator:
             Host.SOURCE, self._snap_hold_prior_source, readable=self._snap_hold_readable_source
         )
         await self._restore_snap_hold(
-            Host.TARGET, self._snap_hold_prior_target, readable=self._snap_hold_readable_target
+            Host.TARGET,
+            self._snap_hold_prior_target,
+            readable=self._snap_hold_readable_target,
+            adopted=self._snap_hold_target_adopted,
         )
 
     async def _run_apt_timer_command(self, host: Host, cmd: str, *, mutates: str | None = None) -> CommandResult:

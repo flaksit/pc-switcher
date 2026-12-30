@@ -28,7 +28,7 @@ A **decision** is the user's answer about an item: apply it, skip it this run, o
 
 **Derived** describes plumbing that is synced because approved software needs it — a repository, its signing key, a pin, a flatpak remote, a block. Never a question of its own.
 
-A **block** is a standing refusal to let software move: an apt hold, a snap refresh hold, a flatpak mask.
+A **block** is a standing refusal to let software move: an apt hold, a snap refresh hold (on one snap, or on all of them at once), a flatpak mask.
 
 An **origin** is where software actually comes from — a repository or remote URL. Not its name: two remotes can share a name and serve different builds.
 
@@ -80,6 +80,7 @@ Each of these is a real cost, given up knowingly.
 - **The target's apt configuration is not under line-by-line control.** Repositories, keys and pins appear because a package was approved.
 - **A pin, hold or mask cannot be kept on one machine only.** They replicate from the source every run until the source drops them.
 - **A snap's revision cannot be kept on one machine only.** The difference is offered every run until the two machines agree.
+- **Snap configuration beyond refresh settings is not synced.** Settings of the machine itself must differ, and a snap's own options can hold credentials.
 - **Version drift and origin divergence are reported, never resolved**, for apt and flatpak. Aligning the two machines is the user's job.
 - **What a hand-installed item actually contains is never compared.** Convergence is the version string, so a copy that is corrupt or half-applied at an unchanged version is invisible.
 - **Removing a hand-installed item reaches only what was named.** Nothing records where else its recipe wrote, so a launcher or a symlink it left elsewhere stays.

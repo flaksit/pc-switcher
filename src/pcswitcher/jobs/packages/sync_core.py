@@ -276,10 +276,14 @@ _UPGRADE_COMMANDS: dict[str, str] = {
 }
 
 # The block item classes: what stops software moving — an apt hold, a snap refresh hold, a
-# flatpak mask. All three are DERIVED (`PKG-FR-BLOCKS-DERIVED`): they replicate from the
-# source without review, they reach no review group, no decision file may record one, and
-# `accept_review` gives every one of them `Decision.APPLY` because nobody was asked.
-BLOCK_ITEM_CLASSES: frozenset[ItemClass] = frozenset({ItemClass.APT_HOLD, ItemClass.SNAP_HOLD, ItemClass.FLATPAK_MASK})
+# flatpak mask — and snapd's machine-wide refresh settings, whose hold is the same refusal
+# for every snap at once (`PKG-FR-SNAP-REFRESH-SETTINGS`). All are DERIVED
+# (`PKG-FR-BLOCKS-DERIVED`): they replicate from the source without review, they reach no
+# review group, no decision file may record one, and `accept_review` gives every one of them
+# `Decision.APPLY` because nobody was asked.
+BLOCK_ITEM_CLASSES: frozenset[ItemClass] = frozenset(
+    {ItemClass.APT_HOLD, ItemClass.SNAP_HOLD, ItemClass.SNAP_REFRESH_SETTING, ItemClass.FLATPAK_MASK}
+)
 
 
 def _merge_rounds(first: ReviewOutcome, second: ReviewOutcome) -> ReviewOutcome:

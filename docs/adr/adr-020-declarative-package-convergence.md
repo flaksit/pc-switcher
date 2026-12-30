@@ -34,7 +34,9 @@ Apt manifest carries `apt-mark showmanual`. Versions float; a mismatch is `REPOR
 
 ### ADR-020-D-SNAP-REVISION — Snap converges revision and channel
 
-Snap embeds the version in its per-user data path (`~/snap/<app>/<rev>`), so both machines must be on the same revision for `folder_sync` to mirror snap data cleanly. Snapd's automatic refresh is paused across the sync window on both hosts with a timeout, and each host's prior setting is restored on cleanup.
+Snap embeds the version in its per-user data path (`~/snap/<app>/<rev>`), so both machines must be on the same revision for `folder_sync` to mirror snap data cleanly. Snapd's automatic refresh is paused across the sync window on both hosts with a timeout, and on cleanup the source's prior setting is restored and the target is given the source's.
+
+Converging can mean downgrading a target that refreshed more recently. The user is therefore offered a refresh of both machines first. It is the only case in which a sync changes software on the source, and it needs a yes in that run.
 
 ### ADR-020-D-DECISION-SHAPE — Decision shape
 

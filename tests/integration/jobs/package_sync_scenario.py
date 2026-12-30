@@ -2811,7 +2811,7 @@ async def assert_every_manager_converged(
 
     apt installs what the target lost, removes what the source lost, and registers the
     source's hold with no review line of its own (`PKG-FR-BLOCKS-DERIVED`). snap lands the
-    target on the source's revision without either machine's `refresh.hold` moving (`PKG-FR-SNAP-REVISION`),
+    target on the source's revision (`PKG-FR-SNAP-REVISION`) and on its `refresh.hold`,
     and the source's per-snap hold reaches the target's `snap list` Notes through the very
     window the orchestrator holds snapd in (#208 D9). flatpak provisions the remote BEFORE
     installing the ref that needs it (`PKG-FR-APT-ORIGIN-DERIVED`), carrying the real signing key (#215) and the
@@ -2860,9 +2860,12 @@ async def assert_every_manager_converged(
     for hold_after, machine in ((source_hold_after, "the source"), (target_hold_after, "the target")):
         assert hold_after is not None, (
             f"the run left {machine} without the refresh.hold this scenario engaged -- "
-            "`PKG-FR-SNAP-REVISION` forbids the convergence mechanism from touching either "
-            "machine's auto-refresh policy"
+            "the run's own pause must be undone, never left cleared"
         )
+    assert target_hold_after == source_hold_after, (
+        f"the target ended on refresh.hold {target_hold_after!r}, not on the source's {source_hold_after!r} "
+        "(`PKG-FR-SNAP-REFRESH-SETTINGS`)"
+    )
 
     after_remotes = nonblank_lines(
         (

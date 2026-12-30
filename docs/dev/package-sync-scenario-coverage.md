@@ -797,7 +797,7 @@ A sideload is a snap whose bytes came from a local `.snap` file; `snap list` sho
 | E64 | E63's install is approved and then fails | The hold fails as its own item; a hold whose snap is no item this run still lands | U | `test_snap_sync:TestHoldAndRevisionFailuresArePerItem::test_hold_for_a_snap_absent_on_target_fails_only_that_item` |
 | E65 | A run that installs, changes, retracks and removes snaps | Not one of those commands sets a refresh hold as a side effect | U | `test_snap_sync:TestNoHold::test_install_change_retrack_and_removal_never_set_a_hold` |
 | E66 | The hold-add command is built for a snap | It always names the snap; the bare form that would hold every snap on the machine is never issued | U | `test_snap_sync:TestHolds::test_hold_converge_never_emits_bare_hold` |
-| E67 | A real sync converges a snap revision on VMs | Neither machine's system-wide refresh policy is different afterwards from what it was before | V | `test_end_to_end_sync:TestEndToEndSync::test_full_sync_pipeline_both_directions` |
+| E67 | A real sync converges a snap revision | Neither machine is left without the machine-wide hold it had | V | `test_end_to_end_sync:TestEndToEndSync::test_full_sync_pipeline_both_directions` |
 | E68 | A permanent answer forced onto a hold ADD from outside the review | Nothing is written to either machine's decision file | U | `test_block_state_decisions:TestABlockCanNeverBeRecorded::test_a_forced_permanent_answer_on_a_snap_hold_records_nothing` |
 | E69 | The same forced onto a hold REMOVAL | Nothing is written to either machine's decision file | U | same test |
 | E70 | A decision file already holds an entry naming `snap:hold:alpha` | The hold still replicates, and nothing about the snap itself is silenced either | U | `test_block_state_decisions:TestABlockCanNeverBeRecorded::test_a_recorded_snap_hold_decision_does_not_silence_the_replication` |
@@ -818,7 +818,7 @@ Driven by the orchestrator around the whole job window; listed here because the 
 | E76 | Atlas had its own refresh hold set to a date; the run ends | Atlas's own hold is back, exactly as it was | U | `test_snap_autorefresh_hold:TestUserHoldIsNeverDestroyed::test_a_prior_hold_survives_the_sync_window[2026-07-24T18:00:00Z]` |
 | E77 | Atlas had an INDEFINITE hold of its own; the run ends | The indefinite hold is back, not a timed one and not none | U | `::test_a_prior_hold_survives_the_sync_window[forever]` |
 | E78 | Neither machine had a hold; the run ends | The suspension the run set is cleared and nothing else is | U | `test_snap_autorefresh_hold:TestUserHoldIsNeverDestroyed::test_only_a_genuinely_absent_hold_is_cleared`, `TestRestore::test_restore_unsets_when_no_prior_hold` |
-| E79 | Different prior policies on the two machines (a date on Atlas, indefinite on Nomad) | Each machine gets its own value back | U | `test_snap_autorefresh_hold:TestRestore::test_restore_preserves_prior_hold_per_host` |
+| E79 | Different prior policies on the two machines (a date on Atlas, indefinite on Nomad) | Each machine gets its own value back, unless `snap_sync` replicated the hold (E144) | U | `test_snap_autorefresh_hold:TestRestore::test_restore_preserves_prior_hold_per_host` |
 | E80 | A machine's prior policy cannot be read | Nothing is written there — the run does not pause that machine at all | U | `test_snap_autorefresh_hold:TestUserHoldIsNeverDestroyed::test_an_unreadable_hold_is_never_written_in_the_first_place` |
 | E81 | Same machine at the end of the run | Its policy is left exactly as found, never cleared | U | `::test_an_unreadable_hold_is_left_alone_rather_than_cleared` |
 | E82 | Atlas's policy is unreadable, Nomad's is fine | Nomad is still paused; one machine's failure does not cost the other its guard | U | `::test_the_readable_host_is_still_paused_when_the_other_is_not` |
@@ -866,6 +866,33 @@ Driven by the orchestrator around the whole job window; listed here because the 
 | E113 | A real sync of two VMs with `snap_sync` and `folder_sync` both on | Nomad ends with no data directory for a revision its own snapd never installed | V | `test_package_sync:TestARunWithNobodyToAsk::test_a_non_interactive_run_names_every_item_applies_none_and_mirrors_only_what_it_may`, which is the handoff itself: the exclusion is built from the listing `folder_sync` reads off the target mid-run, so a revision dir travels only where the target's own snapd holds that revision |
 | E115 | The user declines `alpha`'s install (or it fails), so Nomad's snapd never installs revision 10, and `folder_sync` runs afterwards | `~/snap/alpha/10` does not land on Nomad — the revision it holds data for was never installed there | U V | `test_snap_sync:TestExcludePaths::test_a_snap_the_target_does_not_hold_has_every_revision_dir_excluded`; `test_folder_sync:TestPackageJobExcludeFiltersGating::test_a_snap_the_target_does_not_hold_has_its_data_dir_excluded`; `test_package_sync:TestARunWithNobodyToAsk::test_a_non_interactive_run_names_every_item_applies_none_and_mirrors_only_what_it_may`, where Nomad's own `snap list` names the app nowhere because the install was declined, and `~/snap/<app>/common` arriving is what makes the revision directory's absence a witness |
 
+### E.11 Refreshing before the review (articles: PKG-FR-SNAP-REFRESH-OFFER, PKG-FR-SNAP-DOWNGRADE-SHOWN)
+
+| # | Scenario | Expected | Cov | Test |
+| --- | --- | --- | --- | --- |
+| E127 | `alpha` is revision 10 on Atlas and 12 on Nomad, same channel, and the user approves the refresh | The snaps both machines have are refreshed on both; a snap only one has is not | U | `test_snap_sync:TestRefreshOffer::test_an_approved_refresh_runs_on_both_machines_for_the_snaps_both_have` |
+| E128 | E127's refreshes run and leave both machines on the same revision | They overlap, the job waits for both, and the review finds nothing left to ask | U | `test_snap_sync:TestRefreshOffer::test_the_two_refreshes_overlap_and_the_review_waits_for_both` |
+| E129 | The user declines, or there is nobody to ask | Nothing is refreshed and the difference is reviewed as it stands | U | `test_snap_sync:TestRefreshOffer::test_without_a_yes_nothing_is_refreshed_and_the_review_still_runs` |
+| E130 | The only differences are ones no refresh settles: another channel, a held snap, a snap one machine lacks | Nothing is asked | U | `test_snap_sync:TestRefreshOffer::test_nothing_is_asked_where_a_refresh_settles_no_difference` |
+| E131 | `beta` is held on one machine while `alpha` prompts the question | `beta` is left out of the refresh | U | `test_snap_sync:TestRefreshOffer::test_a_held_snap_is_left_out_of_an_approved_refresh` |
+| E132 | Aligning would downgrade one snap and upgrade another | The question counts and names both, and names both machines | U | `test_snap_sync:TestRefreshOffer::test_the_question_says_what_aligning_would_do_in_each_direction` |
+| E133 | The refresh fails on one machine | The run warns, and the review runs on what each machine ended with | U | `test_snap_sync:TestRefreshOffer::test_a_failed_refresh_is_warned_about_and_the_review_still_runs` |
+| E134 | The user aborts at one machine's confirmation while the other's refresh is running | The running refresh is waited for, then the run ends without a review | U | `test_snap_sync:TestRefreshOffer::test_an_abort_on_one_machine_waits_for_the_other_and_ends_the_run` |
+| E135 | A dry run | Nothing is asked and nothing is refreshed | U | `test_snap_sync:TestRefreshOffer::test_a_dry_run_asks_nothing_and_refreshes_nothing` |
+| E136 | One snap would move back on the same channel, one forward, and one to a lower revision on another channel | The first is alone on a downgrade screen; the other two are on the align screen | U | `test_snap_sync:TestDowngradesStandApart::test_a_downgrade_gets_its_own_screen` |
+
+### E.12 snapd's machine-wide refresh settings (article: PKG-FR-SNAP-REFRESH-SETTINGS)
+
+| # | Scenario | Expected | Cov | Test |
+| --- | --- | --- | --- | --- |
+| E137 | Atlas holds all refreshes `forever`, Nomad does not; the run's own pause is in force | Atlas's own value is replicated, not the pause's, without a review row and without a write while the pause is needed | U | `test_snap_sync:TestRefreshSettings::test_the_sources_hold_is_adopted_and_never_written_during_the_run` |
+| E138 | Only Nomad has a machine-wide hold | It is dropped | U | `test_snap_sync:TestRefreshSettings::test_a_hold_only_the_target_has_is_dropped` |
+| E139 | Both machines have the same settings, one with an option set empty | No change | U | `test_snap_sync:TestRefreshSettings::test_equal_settings_are_no_change` |
+| E140 | One machine's hold cannot be read | The hold is neither copied nor dropped | U | `test_snap_sync:TestRefreshSettings::test_a_hold_that_could_not_be_read_is_not_synced` |
+| E141 | Timer, retention and metered settings differ | Nomad gets Atlas's values and loses the one Atlas does not set; Atlas is not written to | U | `test_snap_sync:TestRefreshSettings::test_the_other_refresh_options_are_written_and_unset_on_the_target_only` |
+| E142 | A dry run with differing settings | They are in the plan and nothing is written | U | `test_snap_sync:TestRefreshSettings::test_a_dry_run_changes_no_setting` |
+| E143 | A machine's refresh settings cannot be read | The job fails naming that machine | U | `test_snap_sync:TestRefreshSettings::test_settings_that_cannot_be_read_fail_the_job` |
+| E144 | A run that replicated the hold ends | Nomad is left on Atlas's hold, or on none where Atlas has none; Atlas gets its own back | U V | `test_snap_autorefresh_hold:TestTheSourcesHoldIsAdopted::test_the_target_ends_the_run_on_the_adopted_hold`; `test_end_to_end_sync:TestEndToEndSync::test_full_sync_pipeline_both_directions` |
 
 ## F. Flatpak
 
@@ -1941,11 +1968,12 @@ Five exits, then the `userinfo` grammar boundary.
 | # | Scenario | Expected | Cov | Test |
 | --- | --- | --- | --- | --- |
 | J144 | Planning | The target answers read-only questions only; no mutating command reaches it before the review | U | `test_snap_sync:TestPlanReadOnly::test_plan_issues_no_mutating_snap_command`; `test_flatpak_sync:TestPlanReadOnly` |
-| J145 | A whole sync | What software Atlas has, and where it gets it from, is unchanged | U V | `test_package_sync_core:TestTheSourceIsNeverConverged::test_a_run_that_converges_the_target_issues_no_write_on_the_source`; `test_end_to_end_sync:TestEndToEndSync::test_full_sync_pipeline_both_directions` |
+| J145 | A whole sync in which no snap refresh was approved | What software Atlas has, and where it gets it from, is unchanged | U V | `test_package_sync_core:TestTheSourceIsNeverConverged::test_a_run_that_converges_the_target_issues_no_write_on_the_source`; `test_end_to_end_sync:TestEndToEndSync::test_full_sync_pipeline_both_directions` |
 | J146 | Source write 1: a "always skip" answer about an item Atlas holds | A mark is recorded on Atlas and nowhere else | U | `test_package_state:TestPipelineWiring::test_skip_always_on_install_writes_to_source_not_target` |
 | J147 | Source write 2: a snippet authored during the review | Written to Atlas's registry, not Nomad's | U | `test_package_sync_core:TestFinalizeUnreproducible::test_authored_snippet_is_written_to_the_source_registry_not_target` |
 | J148 | Source write 3: the snap refresh pause | Applied on Atlas as well as Nomad, and restored afterwards | U | `test_snap_autorefresh_hold:TestConfirmEachCommandGate::test_apply_and_restore_declare_mutations_on_both_hosts` |
-| J149 | No sixth source write exists | Every ungated executor call site in the codebase is accounted for as a read or a tracked gap; a new write fails the audit | U | `test_mutates_audit:TestSourceWrites::test_the_audit_sees_the_gated_call_sites`, `test_mutates_audit:TestSourceWrites::test_no_write_that_can_reach_the_source_is_unaccounted_for`, `test_mutates_audit:TestSourceWrites::test_a_package_sync_writes_exactly_five_things_on_the_source` |
+| J149 | No seventh source write exists | Every ungated executor call site in the codebase is accounted for as a read or a tracked gap; a new write fails the audit | U | `test_mutates_audit:TestSourceWrites::test_the_audit_sees_the_gated_call_sites`, `test_mutates_audit:TestSourceWrites::test_no_write_that_can_reach_the_source_is_unaccounted_for`, `test_mutates_audit:TestSourceWrites::test_a_package_sync_writes_exactly_six_things_on_the_source` |
+| J194 | Source write 6: the user approves a snap refresh | The snaps both machines have are refreshed on Atlas as well as Nomad | U | `test_snap_sync:TestRefreshOffer::test_an_approved_refresh_runs_on_both_machines_for_the_snaps_both_have` |
 | J150 | No package manager's database, store or unpacked files travel between the machines | Only decisions plus the configuration a manager needs travel; the only file transfers a package job makes are repository/pin/config files, signing keys, remote filters and the snippet registry | U | `test_mutates_audit:TestFileTransfers::test_a_package_job_transfers_only_the_three_files_it_is_allowed_to`, `test_mutates_audit:TestFileTransfers::test_nothing_is_ever_fetched_off_the_target` |
 
 ### J.11 The per-command confirmation (article: PKG-FR-CONFIRM-EACH)

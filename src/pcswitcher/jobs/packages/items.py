@@ -105,6 +105,7 @@ class ItemClass(StrEnum):
     SNAP = "snap"
     SNAP_CHANNEL = "snap_channel"
     SNAP_HOLD = "snap_hold"
+    SNAP_REFRESH_SETTING = "snap_refresh_setting"
     FLATPAK_REF = "flatpak_ref"
     FLATPAK_REMOTE = "flatpak_remote"
     FLATPAK_MASK = "flatpak_mask"
