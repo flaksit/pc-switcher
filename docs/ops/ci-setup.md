@@ -79,9 +79,11 @@ PRs targeting any branch other than `main` never trigger this workflow — a sta
 | -------- | ------- | ------- |
 | `claude.yml` | @claude mentions in issues, comments and reviews | AI assistant |
 | `pr-requires-issue-closing.yml` | PR opened/edited/synchronize/reopened/ready_for_review | Enforce that issues are closed via PR description/title |
-| `vm-updates.yml` | Daily at 02:00 UTC, plus `workflow_dispatch` | Upgrade test VMs and retake the baseline snapshots |
+| `vm-updates.yml` | Daily at 02:00 UTC, plus `workflow_dispatch` | Upgrade test VMs and retake the baseline snapshots; prune held integration runs |
 
 The VM Updates workflow runs daily to incorporate security updates into the baseline snapshots within a reasonable delay.
+
+Its separate `prune-held-runs` job deletes `Integration Tests` runs on `main` that GitHub holds as `action_required`, except the newest one, which stays as the sign that runs are being held.
 
 ## Branch Protection Rules (main)
 

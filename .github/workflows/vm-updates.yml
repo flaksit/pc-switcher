@@ -127,3 +127,25 @@ jobs:
         run: |
           echo "::warning::Test VMs (pc1, pc2) do not exist. Skipping upgrade."
           echo "VMs are created on-demand when integration tests run."
+
+  prune-held-runs:
+    name: Prune held integration test runs
+    runs-on: ubuntu-latest
+    # GitHub can hold scheduled runs as action_required, one more every night.
+    # This lives here and not in integration-tests.yml because a held run executes
+    # no steps, while this workflow kept running during such a hold.
+    permissions:
+      actions: write
+    steps:
+      - name: Delete all but the newest held run on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        # The newest one stays as the visible sign that runs are being held.
+        run: |
+          set -euo pipefail
+          ids=$(gh run list --workflow integration-tests.yml --branch main --status action_required \
+            --limit 100 --json databaseId --jq '.[1:][].databaseId')
+          for id in $ids; do
+            gh run delete "$id"
+          done
