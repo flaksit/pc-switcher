@@ -6,7 +6,9 @@ All executor interactions are mocked; no real snap/snapd commands run.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -27,7 +29,7 @@ from pcswitcher.jobs.packages.review import (
 from pcswitcher.jobs.packages.snap_listing import SnapItem
 from pcswitcher.jobs.packages.sync_core import PackageItemFailures, PackagePlan
 from pcswitcher.jobs.snap_sync import SnapSyncJob, snap_sync_exclude_paths, target_snap_revisions
-from pcswitcher.models import CommandResult, Host, LogLevel, ValidationError
+from pcswitcher.models import CommandResult, Host, LogLevel, SyncAbortedByUser, ValidationError
 from pcswitcher.orchestrator import Orchestrator
 
 # `Name Version Rev Tracking Publisher Notes` matches the live layout RESEARCH.md
@@ -411,7 +413,7 @@ class TestConvergeRevisionAndChannel:
     @staticmethod
     def _converge_commands(target: MagicMock) -> list[str]:
         """Every mutating snap command issued, in order — plan()'s own reads filtered out."""
-        return [cmd for cmd in all_calls(target) if cmd.startswith("sudo snap ")]
+        return [cmd for cmd in all_calls(target) if cmd.startswith("sudo snap ") and " get " not in cmd]
 
     @pytest.mark.asyncio
     async def test_install_ends_tracking_the_sources_channel(self) -> None:
@@ -1662,6 +1664,10 @@ class TestNoRunReachesSudoValidationDidNotClear:
             for name, machine in (("source", validate_source), ("target", validate_target))
             if "sudo --non-interactive true" in all_calls(machine)
         }
+        # The pause this job declares has the run probe `snap` on BOTH machines before any job
+        # starts (`Orchestrator._validate_run_pause_grants`), which covers the source.
+        if any("/usr/bin/snap" in pause.sudo_commands for pause in SnapSyncJob.declare_run_pauses()):
+            cleared |= {"source", "target"}
 
         assert sudoed <= cleared, (
             f"the run sudoes on {sorted(sudoed - cleared)}, which validation never probed:"
@@ -1917,3 +1923,352 @@ class TestMarksFollowWhatSnapdReports:
         target = await self._run(listing=SNAP_LIST_TARGET, decisions=decisions)
 
         assert not [cmd for cmd in all_calls(target) if "mv --force" in cmd]
+
+
+class _Reviewer:
+    """Answers the refresh question with `refresh`, and skips every item of the review."""
+
+    def __init__(self, *, refresh: bool | None) -> None:
+        self.refresh = refresh
+        self.asked: list[tuple[str, str]] = []
+        self.reviewed: list[ReviewGroup] = []
+
+    async def review(self, groups: Sequence[ReviewGroup]) -> ReviewOutcome:
+        self.reviewed.extend(groups)
+        return ReviewOutcome(
+            decisions={e.item_id: Decision.SKIP_ONCE for g in groups for e in g.entries}, was_interactive=True
+        )
+
+    async def ask_gate(self, *, title: str, message: str, proceed_label: str, stop_label: str) -> bool | None:
+        self.asked.append((title, message))
+        return self.refresh
+
+
+def _listing(*rows: tuple[str, int, str, str]) -> str:
+    return _HEADER + "".join(f"{name} 1.0 {rev} {channel} pub✓ {notes}\n" for name, rev, channel, notes in rows)
+
+
+STABLE = "latest/stable"
+
+
+class TestRefreshOffer:
+    """`PKG-FR-SNAP-REFRESH-OFFER` — both machines are refreshed at once, before the review."""
+
+    @staticmethod
+    def _job(
+        source: str, target: str, *, refresh: bool | None = True, dry_run: bool = False
+    ) -> tuple[SnapSyncJob, _Reviewer, MagicMock, MagicMock]:
+        context, source_mock, target_mock = make_context(
+            source_responses={"snap list --all": CommandResult(0, source, "")},
+            target_responses={"snap list --all": CommandResult(0, target, "")},
+            dry_run=dry_run,
+        )
+        reviewer = _Reviewer(refresh=refresh)
+        return SnapSyncJob(replace(context, reviewer=reviewer)), reviewer, source_mock, target_mock
+
+    @staticmethod
+    def _refreshes(mock: MagicMock) -> list[str]:
+        return [cmd for cmd in all_calls(mock) if cmd.startswith("sudo snap refresh ") and "--" not in cmd]
+
+    @pytest.mark.asyncio
+    async def test_an_approved_refresh_runs_on_both_machines_for_the_snaps_both_have(self) -> None:
+        """E127, J194 — a snap only one machine has is not refreshed: the review decides about it."""
+        job, reviewer, source, target = self._job(
+            _listing(("alpha", 10, STABLE, "-"), ("beta", 5, STABLE, "-"), ("mine", 1, STABLE, "-")),
+            _listing(("alpha", 12, STABLE, "-"), ("beta", 5, STABLE, "-"), ("theirs", 1, STABLE, "-")),
+        )
+
+        await job.execute()
+
+        assert len(reviewer.asked) == 1
+        assert self._refreshes(source) == ["sudo snap refresh alpha beta"]
+        assert self._refreshes(target) == ["sudo snap refresh alpha beta"]
+        for mock in (source, target):
+            call = next(c for c in mock.run_command.call_args_list if c.args[0].startswith("sudo snap refresh"))
+            assert call.kwargs["mutates"]
+
+    @pytest.mark.asyncio
+    async def test_the_two_refreshes_overlap_and_the_review_waits_for_both(self) -> None:
+        """E128 — each side's refresh finishes only once the other has started, so running them
+        one after the other would time out here."""
+        listing = {"source": _listing(("alpha", 10, STABLE, "-")), "target": _listing(("alpha", 12, STABLE, "-"))}
+        job, reviewer, source, target = self._job("", "")
+        started = {"source": asyncio.Event(), "target": asyncio.Event()}
+
+        def machine(name: str, other: str) -> Callable[..., object]:
+            async def run(cmd: str, **_: object) -> CommandResult:
+                if cmd == "snap list --all":
+                    return CommandResult(0, listing[name], "")
+                if cmd.startswith("sudo snap refresh"):
+                    started[name].set()
+                    await started[other].wait()
+                    listing[name] = _listing(("alpha", 13, STABLE, "-"))
+                return CommandResult(0, "", "")
+
+            return run
+
+        source.run_command.side_effect = machine("source", "target")
+        target.run_command.side_effect = machine("target", "source")
+
+        await asyncio.wait_for(job.execute(), timeout=5)
+
+        assert len(reviewer.asked) == 1
+        assert reviewer.reviewed == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("answer", [False, None])
+    async def test_without_a_yes_nothing_is_refreshed_and_the_review_still_runs(self, answer: bool | None) -> None:
+        """E129 — declined, or nobody there to ask."""
+        job, reviewer, source, target = self._job(
+            _listing(("alpha", 10, STABLE, "-")), _listing(("alpha", 12, STABLE, "-")), refresh=answer
+        )
+
+        await job.execute()
+
+        assert self._refreshes(source) == self._refreshes(target) == []
+        assert [e.item_id for g in reviewer.reviewed for e in g.entries] == ["snap:alpha"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("source", "target"),
+        [
+            pytest.param(("alpha", 10, STABLE, "-"), ("alpha", 10, STABLE, "-"), id="same-revision"),
+            pytest.param(("alpha", 10, STABLE, "-"), ("alpha", 12, "latest/edge", "-"), id="other-channel"),
+            pytest.param(("alpha", 10, STABLE, "held"), ("alpha", 12, STABLE, "-"), id="held-on-source"),
+            pytest.param(("alpha", 10, STABLE, "-"), ("alpha", 12, STABLE, "held"), id="held-on-target"),
+            pytest.param(("alpha", 10, STABLE, "-"), ("beta", 12, STABLE, "-"), id="no-snap-in-common"),
+        ],
+    )
+    async def test_nothing_is_asked_where_a_refresh_settles_no_difference(
+        self, source: tuple[str, int, str, str], target: tuple[str, int, str, str]
+    ) -> None:
+        """E130 — asking would promise a convergence no refresh delivers."""
+        job, reviewer, _source, _target = self._job(_listing(source), _listing(target))
+
+        await job.execute()
+
+        assert reviewer.asked == []
+
+    @pytest.mark.asyncio
+    async def test_a_held_snap_is_left_out_of_an_approved_refresh(self) -> None:
+        """E131 — naming a snap to `snap refresh` overrides its hold."""
+        job, _reviewer, source, target = self._job(
+            _listing(("alpha", 10, STABLE, "-"), ("beta", 5, STABLE, "held")),
+            _listing(("alpha", 12, STABLE, "-"), ("beta", 6, STABLE, "-")),
+        )
+
+        await job.execute()
+
+        assert self._refreshes(source) == self._refreshes(target) == ["sudo snap refresh alpha"]
+
+    @pytest.mark.asyncio
+    async def test_the_question_says_what_aligning_would_do_in_each_direction(self) -> None:
+        """E132 — both directions are counted and named."""
+        job, reviewer, _source, _target = self._job(
+            _listing(("alpha", 10, STABLE, "-"), ("beta", 7, STABLE, "-")),
+            _listing(("alpha", 12, STABLE, "-"), ("beta", 5, STABLE, "-")),
+        )
+
+        await job.execute()
+
+        title, message = reviewer.asked[0]
+        assert "source-host" in title and "target-host" in title
+        assert "downgrade 1 snap on target-host: alpha" in message
+        assert "upgrade 1 snap on target-host: beta" in message
+
+    @pytest.mark.asyncio
+    async def test_a_failed_refresh_is_warned_about_and_the_review_still_runs(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """E133 — a refresh only narrows the differences, so failing one is not the job's failure."""
+        job, reviewer, source, target = self._job(
+            _listing(("alpha", 10, STABLE, "-")), _listing(("alpha", 12, STABLE, "-"))
+        )
+        source.run_command.side_effect = respond_to(
+            {
+                "snap list --all": CommandResult(0, _listing(("alpha", 10, STABLE, "-")), ""),
+                "sudo snap refresh": CommandResult(1, "", "snap alpha has running apps"),
+            }
+        )
+
+        await job.execute()
+
+        assert self._refreshes(target)
+        assert [r.levelname for r in caplog.records if "running apps" in r.getMessage()] == ["WARNING"]
+        assert [e.item_id for g in reviewer.reviewed for e in g.entries] == ["snap:alpha"]
+
+    @pytest.mark.asyncio
+    async def test_an_abort_on_one_machine_waits_for_the_other_and_ends_the_run(self) -> None:
+        """E134 — the abort is a declined `--confirm-each-command` prompt."""
+        job, reviewer, source, target = self._job(
+            _listing(("alpha", 10, STABLE, "-")), _listing(("alpha", 12, STABLE, "-"))
+        )
+        finished = asyncio.Event()
+
+        async def on_source(cmd: str, **_: object) -> CommandResult:
+            if cmd.startswith("sudo snap refresh"):
+                await asyncio.sleep(0.01)
+                finished.set()
+            return CommandResult(0, _listing(("alpha", 10, STABLE, "-")) if "snap list" in cmd else "", "")
+
+        def on_target(cmd: str, **_: object) -> CommandResult:
+            if cmd.startswith("sudo snap refresh"):
+                raise SyncAbortedByUser("declined")
+            return CommandResult(0, _listing(("alpha", 12, STABLE, "-")) if "snap list" in cmd else "", "")
+
+        source.run_command.side_effect = on_source
+        target.run_command.side_effect = on_target
+
+        with pytest.raises(SyncAbortedByUser):
+            await job.execute()
+
+        assert finished.is_set()
+        assert reviewer.reviewed == []
+
+    @pytest.mark.asyncio
+    async def test_a_dry_run_asks_nothing_and_refreshes_nothing(self) -> None:
+        """E135 — a refresh is a change like any other."""
+        job, reviewer, source, target = self._job(
+            _listing(("alpha", 10, STABLE, "-")), _listing(("alpha", 12, STABLE, "-")), dry_run=True
+        )
+
+        await job.execute()
+
+        assert reviewer.asked == []
+        assert self._refreshes(source) == self._refreshes(target) == []
+
+
+class TestDowngradesStandApart:
+    @pytest.mark.asyncio
+    async def test_a_downgrade_gets_its_own_screen(self) -> None:
+        """E136 — a lower revision on another channel is no downgrade: revisions count uploads."""
+        context, _source, _target = make_context(
+            source_responses={
+                "snap list --all": CommandResult(
+                    0, _listing(("down", 9, STABLE, "-"), ("up", 12, STABLE, "-"), ("moved", 9, STABLE, "-")), ""
+                )
+            },
+            target_responses={
+                "snap list --all": CommandResult(
+                    0, _listing(("down", 10, STABLE, "-"), ("up", 10, STABLE, "-"), ("moved", 10, "beta", "-")), ""
+                )
+            },
+        )
+
+        plan = await SnapSyncJob(context).plan()
+
+        assert [(g.title, [e.item_id for e in g.entries]) for g in plan.groups] == [
+            ("Align snap versions on target-host?", ["snap:up", "snap:moved"]),
+            ("Downgrade snaps on target-host?", ["snap:down"]),
+        ]
+        options = _options_for(plan.groups[1], source_hostname="source-host", target_hostname="target-host")
+        assert [o.word for o in options] == ["downgrade", "skip now"]
+
+
+class TestRefreshSettings:
+    """`PKG-FR-SNAP-REFRESH-SETTINGS` — snapd's machine-wide `refresh.*` options replicate."""
+
+    UNSET = CommandResult(1, "", 'error: snap "core" has no "refresh" configuration option')
+    HOLD_UNSET = CommandResult(1, "", 'error: snap "core" has no "refresh.hold" configuration option')
+
+    @classmethod
+    async def _run(
+        cls,
+        *,
+        source_hold: CommandResult = HOLD_UNSET,
+        target_hold: CommandResult = HOLD_UNSET,
+        source_settings: CommandResult = UNSET,
+        target_settings: CommandResult = UNSET,
+        dry_run: bool = False,
+    ) -> tuple[PackagePlan, list[str | None], list[str], list[str]]:
+        """validate + execute, returning the plan, the adopted holds and each machine's writes."""
+        context, source, target = make_context(
+            source_responses={"get system refresh.hold": source_hold, "get -d system refresh": source_settings},
+            target_responses={"get system refresh.hold": target_hold, "get -d system refresh": target_settings},
+            dry_run=dry_run,
+        )
+        adopted: list[str | None] = []
+        job = SnapSyncJob(replace(context, reviewer=_Reviewer(refresh=None), adopt_target_snap_hold=adopted.append))
+        assert await job.validate() == []
+        plan = await job.plan()
+        await job.execute()
+        writes = [[c for c in all_calls(m) if c.startswith("sudo snap set")] for m in (source, target)]
+        return plan, adopted, writes[0], writes[1]
+
+    @pytest.mark.asyncio
+    async def test_the_sources_hold_is_adopted_and_never_written_during_the_run(self) -> None:
+        """E137 — the option itself shows the run's own pause by the time the job plans, and that
+        value must not travel."""
+        pause = CommandResult(0, '{"refresh": {"hold": "2026-01-01T06:00:00Z"}}', "")
+
+        plan, adopted, source_writes, target_writes = await self._run(
+            source_hold=CommandResult(0, "forever\n", ""), source_settings=pause, target_settings=pause
+        )
+
+        assert [d.item_id for d in plan.diffs] == ["snap-refresh:hold"]
+        assert plan.groups == ()
+        assert adopted == ["forever"]
+        assert source_writes == target_writes == []
+
+    @pytest.mark.asyncio
+    async def test_a_hold_only_the_target_has_is_dropped(self) -> None:
+        """E138 — the source is the only statement of intent, for a hold's absence too."""
+        _plan, adopted, _source, _target = await self._run(target_hold=CommandResult(0, "forever\n", ""))
+
+        assert adopted == [None]
+
+    @pytest.mark.asyncio
+    async def test_equal_settings_are_no_change(self) -> None:
+        """E139 — an option set empty is the same as one never set."""
+        plan, adopted, _source, _target = await self._run(
+            source_hold=CommandResult(0, "\n", ""),
+            source_settings=CommandResult(0, '{"refresh": {"hold": "", "retain": 2}}', ""),
+            target_settings=CommandResult(0, '{"refresh": {"retain": 2}}', ""),
+        )
+
+        assert plan.diffs == ()
+        assert adopted == []
+
+    @pytest.mark.asyncio
+    async def test_a_hold_that_could_not_be_read_is_not_synced(self) -> None:
+        """E140 — on either machine: the other's value alone justifies neither a copy nor a clear."""
+        forever, denied = CommandResult(0, "forever\n", ""), CommandResult(1, "", "error: access denied")
+
+        for source_hold, target_hold in ((forever, denied), (denied, forever)):
+            plan, adopted, _source, _target = await self._run(source_hold=source_hold, target_hold=target_hold)
+            assert plan.diffs == ()
+            assert adopted == []
+
+    @pytest.mark.asyncio
+    async def test_the_other_refresh_options_are_written_and_unset_on_the_target_only(self) -> None:
+        """E141 — each option travels on its own, in both directions."""
+        plan, _adopted, source_writes, target_writes = await self._run(
+            source_settings=CommandResult(0, '{"refresh": {"timer": "fri,23:00-01:00", "retain": 3}}', ""),
+            target_settings=CommandResult(0, '{"refresh": {"retain": 2, "metered": "hold"}}', ""),
+        )
+
+        assert plan.groups == ()
+        assert target_writes == [
+            "sudo snap set system 'refresh.metered!'",
+            "sudo snap set system refresh.retain=3",
+            "sudo snap set system refresh.timer=fri,23:00-01:00",
+        ]
+        assert source_writes == []
+
+    @pytest.mark.asyncio
+    async def test_a_dry_run_changes_no_setting(self) -> None:
+        """E142 — the plan still carries them, so the preview names them."""
+        plan, adopted, source_writes, target_writes = await self._run(
+            source_hold=CommandResult(0, "forever\n", ""),
+            source_settings=CommandResult(0, '{"refresh": {"retain": 3}}', ""),
+            dry_run=True,
+        )
+
+        assert len(plan.diffs) == 2
+        assert adopted == source_writes == target_writes == []
+
+    @pytest.mark.asyncio
+    async def test_settings_that_cannot_be_read_fail_the_job(self) -> None:
+        """E143 — a dead read must not pass for a machine with no settings."""
+        with pytest.raises(ProbeFailed, match="target-host"):
+            await self._run(target_settings=CommandResult(1, "", "cannot communicate with server"))

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from pcswitcher.confirmer import Confirmer
     from pcswitcher.events import EventBus
@@ -54,3 +54,8 @@ class JobContext:
     # `None` default so the lightweight `JobContext(...)` constructions in existing unit
     # tests keep working; `None` means "no siblings known", reproducing today's behavior.
     enabled_sync_jobs: Mapping[str, bool] | None = None
+    # Hands the orchestrator the `refresh.hold` the target is to END the run with (None = no
+    # hold). A job cannot write the option itself: the run's own snapd pause occupies it until
+    # cleanup, and cleanup would overwrite whatever was written underneath. Optional for the
+    # same reason `reviewer` is.
+    adopt_target_snap_hold: Callable[[str | None], None] | None = None

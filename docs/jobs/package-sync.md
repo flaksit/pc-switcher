@@ -75,7 +75,17 @@ Four questions take **two** answers only (act, or leave it — no record either 
 - Overwriting a repository file both machines have with different content
 - Repointing a flatpak remote a machine-specific app depends on
 
-A snap's revision/channel change also takes two answers: nobody keeps a revision as a standing preference per machine.
+A snap's revision/channel change also takes two answers: nobody keeps a revision as a standing preference per machine. A change that moves the target back to an older revision is on its own screen, `Downgrade snaps on nomad?`.
+
+### Refreshing snaps first
+
+When snaps differ in revision, `snap_sync` first asks whether to refresh them on both machines. Say yes and it runs `snap refresh` on both at the same time, waits, compares again, and asks only about what still differs. Say no and you go straight to the review.
+
+This is the one question that can change software on the source. It covers only snaps both machines have, and leaves out any that are held or marked machine-specific. A refresh that fails (an app still open, for example) is a warning; the review then works with what each machine ended up on. A run with no terminal, a dry run and the `--apply-package-*` flags never refresh.
+
+### Snap refresh settings
+
+snapd's own `refresh.*` settings, including `snap refresh --hold` for all snaps, are copied to the target without a question. With the hold set on both, snaps move only when you refresh or sync. Other snap configuration is not synced: hostname, timezone and network settings belong to the machine, and options of individual snaps, manual connections and aliases are left alone.
 
 **Removal groups start at skip-now.** A bulk confirm can never silently delete something. So do groups that would overwrite an `apt.conf.d` file the target already holds.
 
@@ -160,7 +170,7 @@ Each enabled job needs passwordless sudo where it writes:
 | Job | Source | Target |
 | --- | --- | --- |
 | `apt_sync` | required | required |
-| `snap_sync` | none | required |
+| `snap_sync` | required (`/usr/bin/snap`) | required |
 | `flatpak_sync` | none | required only when a system-scope item is in play on either machine |
 | `manual_deb_sync` | none | none |
 | `manual_snap_sync` | none | none |
@@ -171,7 +181,7 @@ The other `manual_*` jobs pre-validate no sudo: their detection reads unprivileg
 
 `apt_sync` refuses to start while apt cannot fetch and verify every repository configured on either machine — a vendor that rotated its signing key is the usual cause. Your own `apt-get update` only warns about that and keeps the old index, but on a machine that never had the repository it is an error that blocks every install. pc-switcher checks with a throwaway `apt-get update` that leaves your package lists alone, quotes apt's errors, and tells you to fix or remove the repository and confirm with `sudo apt-get update`.
 
-A run also pauses each machine's automatic updaters for the sync window and restores them afterwards, so nothing moves package state under a job mid-convergence. Each pause is held only where a job that is enabled needs it: snapd's auto-refresh for `snap_sync` and `folder_sync`, the apt update timers for `apt_sync`, `manual_deb_sync` and `manual_installs_sync`. The pauses expire on their own if the run dies.
+A run also pauses each machine's automatic updaters for the sync window and restores them afterwards (the target gets the source's snap hold, if `snap_sync` is enabled), so nothing moves package state under a job mid-convergence. Each pause is held only where a job that is enabled needs it: snapd's auto-refresh for `snap_sync` and `folder_sync`, the apt update timers for `apt_sync`, `manual_deb_sync` and `manual_installs_sync`. The pauses expire on their own if the run dies.
 
 The pauses are pc-switcher's own commands, on both machines, so they need passwordless sudo on both — `/usr/bin/snap` for the snapd pause, `/usr/bin/systemctl` and `/usr/bin/systemd-run` for the apt one. Whichever of them your enabled jobs ask for is checked before the run starts, and a machine that cannot run them refuses the sync with the sudoers line to add. That is why a run of nothing but `manual_deb_sync` still asks both machines for sudo, though the job itself needs none.
 

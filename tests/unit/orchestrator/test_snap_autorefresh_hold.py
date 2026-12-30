@@ -831,3 +831,24 @@ class TestWarningsNameTheMachines:
         warnings = self._named(orchestrator)
         assert any(f"Error restoring snapd refresh.hold on {SOURCE_MACHINE}" in w for w in warnings)
         assert any(f"Error restoring snapd refresh.hold on {TARGET_MACHINE}" in w for w in warnings)
+
+
+class TestTheSourcesHoldIsAdopted:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("adopted", "written"), [("forever", "refresh.hold=forever"), (None, 'refresh.hold=""')])
+    async def test_the_target_ends_the_run_on_the_adopted_hold(self, adopted: str | None, written: str) -> None:
+        """E144 — and the source still gets its own back, whatever the target adopted."""
+        own = CommandResult(0, "2030-01-01T00:00:00Z\n", "")
+        orchestrator, source, target = make_orchestrator(
+            snap_sync_enabled=True,
+            source_responses={"get system refresh.hold": own},
+            target_responses={"get system refresh.hold": own},
+        )
+        await orchestrator._hold_snap_autorefresh()  # pyright: ignore[reportPrivateUsage]
+        orchestrator._adopt_target_snap_hold(adopted)  # pyright: ignore[reportPrivateUsage]
+
+        await orchestrator._restore_snap_autorefresh()  # pyright: ignore[reportPrivateUsage]
+
+        assert all_calls(target)[-1] == f"sudo snap set system {written}"
+        assert SOURCE_MACHINE in target.run_command.call_args.kwargs["mutates"]
+        assert all_calls(source)[-1] == "sudo snap set system refresh.hold=2030-01-01T00:00:00Z"

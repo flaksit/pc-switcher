@@ -5,13 +5,20 @@ WARNING — `snap refresh --hold` with NO snap name is a MUTATING command: calle
 way it silently sets an INDEFINITE GLOBAL hold on auto-refresh for every snap on the
 machine (RESEARCH Pitfall 1 — discovered live against a real machine during package-sync
 research, and only undone with a manual `snap refresh --unhold`). This module never
-calls it. Hold state is inspected only through the read-only `sudo snap get system
-refresh.hold` (`validate()`, informational only, never acted on; sudo because snapd
-admin-gates reading snap config, not because the read changes anything). Convergence uses
-only `snap install --revision=<N>` and `snap refresh --revision=<N>`, which land the
-target on the source's exact revision without touching the standing auto-refresh
-policy at all — the mechanism `PKG-FR-SNAP-REVISION` requires: both machines converge on the same
-revision, neither stops updating.
+calls it. Convergence uses only `snap install --revision=<N>` and `snap refresh
+--revision=<N>`, which land the target on the source's exact revision without touching the
+standing auto-refresh policy at all.
+
+That policy is replicated on purpose and separately (`PKG-FR-SNAP-REFRESH-SETTINGS`): every
+`refresh.*` system option the source sets, its machine-wide hold included, becomes the
+target's. The rest of snapd's system configuration (hostname, timezone, network,
+certificates) describes the machine itself and is left alone.
+
+Before the review, `execute()` offers to refresh the snaps both machines have, on both
+machines at once (`PKG-FR-SNAP-REFRESH-OFFER`). Where the target is AHEAD of the source,
+converging means downgrading it, usually only because the source has not refreshed; bringing
+both to what the store serves now removes most such differences, and `plan()` then runs on
+what is left.
 
 The snapd store stays authoritative for its own state (`PKG-FR-MANAGER-CONVERGES`): this job never touches
 `/var/lib/snapd` directly, only shells out to `snap` itself, the same shape
@@ -54,8 +61,12 @@ every value that differs, satisfying `PKG-FR-SKIP-ONCE`'s "review names the conc
 
 from __future__ import annotations
 
+import asyncio
+import json
 import shlex
-from collections.abc import Mapping, Sequence
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, override
 
@@ -68,7 +79,7 @@ from pcswitcher.jobs.packages.items import (
     Machines,
 )
 from pcswitcher.jobs.packages.probes import require_answer
-from pcswitcher.jobs.packages.review import Decision
+from pcswitcher.jobs.packages.review import Decision, ReviewGroup, change_title
 from pcswitcher.jobs.packages.snap_listing import SnapItem, parse_snap_list, partition_sideloaded
 from pcswitcher.jobs.packages.state import DecisionEntry, filter_inert, marks_on_either
 from pcswitcher.jobs.packages.sync_core import (
@@ -76,8 +87,9 @@ from pcswitcher.jobs.packages.sync_core import (
     ConvergeItemFailed,
     PackagePlan,
     PackageSyncJob,
+    counted,
 )
-from pcswitcher.models import CommandResult, FirstSyncScope, Host, LogLevel, RunPause, ValidationError
+from pcswitcher.models import CommandResult, FirstSyncScope, Host, LogLevel, ProgressUpdate, RunPause, ValidationError
 from pcswitcher.sudoers import passwordless_sudo_hint
 
 if TYPE_CHECKING:
@@ -94,6 +106,18 @@ _SNAP_ID_PREFIX = "snap:"
 # `snap:hold:<name>` REMOVE would be misrouted into `_converge_remove` as a `snap:`
 # item (D4 — route by prefix, never by action).
 _SNAP_HOLD_ID_PREFIX = "snap:hold:"
+
+# A snapd `refresh.*` option's item_id: this prefix + the option's name under `refresh`.
+# Deliberately outside the `snap:` namespace, where every id names a snap.
+_REFRESH_SETTING_ID_PREFIX = "snap-refresh:"
+
+# The one `refresh.*` option the run's own auto-refresh pause overwrites, so its standing
+# value is not what `snap get` reports once the job window is open.
+_HOLD_SETTING = "hold"
+
+# snapd's answer for an option (or a whole section) nobody ever set, as opposed to a read
+# that failed.
+_OPTION_UNSET_MARKER = 'has no "refresh'
 
 # Binaries this job runs under sudo, quoted back to the user when the passwordless-sudo
 # check fails. A lower bound on what must be permitted, not an exact scope (ADR-013).
@@ -192,6 +216,52 @@ def _change_diff(item_id: str, source_item: SnapItem, target_item: SnapItem, mac
         label=target_item.label(),
         detail=detail,
     )
+
+
+def _is_downgrade(source_item: SnapItem | None, target_item: SnapItem | None) -> bool:
+    """Whether converging moves the target BACK. Only answerable within one channel: the
+    store numbers uploads, so a higher revision on another channel is not a newer one.
+    """
+    return (
+        source_item is not None
+        and target_item is not None
+        and source_item.channel == target_item.channel
+        and source_item.revision.isdigit()
+        and target_item.revision.isdigit()
+        and int(source_item.revision) < int(target_item.revision)
+    )
+
+
+def _diff_refresh_settings(source: Mapping[str, Any], target: Mapping[str, Any]) -> list[ItemDiff]:
+    """One derived diff per `refresh.*` option the machines disagree on
+    (`PKG-FR-SNAP-REFRESH-SETTINGS`), in a stable order.
+    """
+    diffs: list[ItemDiff] = []
+    for key in sorted({*source, *target}):
+        if source.get(key) == target.get(key):
+            continue
+        if key not in target:
+            action, diff_class = DiffAction.INSTALL, DiffClass.MISSING_ON_TARGET
+        elif key not in source:
+            action, diff_class = DiffAction.REMOVE, DiffClass.EXTRA_ON_TARGET
+        else:
+            action, diff_class = DiffAction.CHANGE, DiffClass.VERSION_MISMATCH
+        diffs.append(
+            ItemDiff(
+                item_class=ItemClass.SNAP_REFRESH_SETTING,
+                diff_class=diff_class,
+                action=action,
+                item_id=f"{_REFRESH_SETTING_ID_PREFIX}{key}",
+                label=f"snapd setting refresh.{key} ({_setting_text(source.get(key, target.get(key)))})",
+                detail=None,
+            )
+        )
+    return diffs
+
+
+def _setting_text(value: Any) -> str:
+    """A setting's value as `snap set` takes it: a string bare, anything else as JSON."""
+    return value if isinstance(value, str) else json.dumps(value)
 
 
 def _hold_diff(name: str, *, in_source: bool) -> ItemDiff:
@@ -389,6 +459,11 @@ class SnapSyncJob(PackageSyncJob):
         # literal N, which has to come from somewhere other than the diff itself.
         self._source_items_by_id: dict[str, SnapItem] = {}
         self._target_items_by_id: dict[str, SnapItem] = {}
+        # Each machine's own `refresh.hold`, read by validate() because that runs before the
+        # run's pause overwrites the option. A machine whose hold could not be read is absent,
+        # which keeps the hold out of the diff; None means it was read and there is none.
+        self._standing_holds: dict[Host, str | None] = {}
+        self._source_refresh_settings: dict[str, Any] = {}
 
     async def capture_source_items(self) -> Sequence[SnapItem]:  # pyright: ignore[reportIncompatibleMethodOverride]
         """`snap list --all` on the source (`PKG-FR-SNAP-REVISION`).
@@ -470,7 +545,38 @@ class SnapSyncJob(PackageSyncJob):
         (`PKG-FR-JOB-INDEPENDENCE`/`PKG-FR-MANUAL-SCOPE`).
         """
         source_decisions, target_decisions = await self._load_live_decisions()
+        source_items, target_items = await self._comparable_items(source_decisions, target_decisions)
 
+        self._source_items_by_id = {item.item_id: item for item in source_items}
+        self._target_items_by_id = {item.item_id: item for item in target_items}
+
+        self._source_refresh_settings = await self._refresh_settings(Host.SOURCE)
+        target_refresh_settings = await self._refresh_settings(Host.TARGET)
+        if len(self._standing_holds) < len(Host):
+            # One side's hold is unknown, so neither copying nor clearing it is justified.
+            self._source_refresh_settings.pop(_HOLD_SETTING, None)
+            target_refresh_settings.pop(_HOLD_SETTING, None)
+
+        # `_drop_inert_diffs` after the diff, not `filter_inert` before it: a hold's
+        # identity is `snap:hold:<name>`, which no `SnapItem` carries (its own id is
+        # `snap:<name>`), so a recorded hold decision can only be matched on the ItemDiff.
+        diffs = self._drop_inert_diffs(
+            [
+                *_diff_snap_items(source_items, target_items, self.machines),
+                *_diff_refresh_settings(self._source_refresh_settings, target_refresh_settings),
+            ],
+            source_decisions,
+            target_decisions,
+        )
+        groups = self._build_review_groups(diffs)
+        return PackagePlan(manager=self.manager_id, diffs=diffs, groups=groups)
+
+    async def _comparable_items(
+        self, source_decisions: Mapping[str, DecisionEntry], target_decisions: Mapping[str, DecisionEntry]
+    ) -> tuple[list[SnapItem], list[SnapItem]]:
+        """Both machines' snaps as this job may compare them: no sideload, nothing marked.
+        Read-only.
+        """
         # Sideloads are partitioned off the RAW listing, before the machine-specific filter:
         # filtering first would drop a marked sideload before `withheld` below could see it,
         # leaving the OTHER machine's copy of that name unmatched — and an unmatched entry is
@@ -493,18 +599,157 @@ class SnapSyncJob(PackageSyncJob):
         withheld = {item.name for item in (*source_sideloaded, *target_sideloaded)}
         source_items = [item for item in source_items if item.name not in withheld]
         target_items = [item for item in target_items if item.name not in withheld]
+        return source_items, target_items
 
-        self._source_items_by_id = {item.item_id: item for item in source_items}
-        self._target_items_by_id = {item.item_id: item for item in target_items}
+    async def _refresh_settings(self, host: Host) -> dict[str, Any]:
+        """`host`'s `refresh.*` system options, with an option set empty read as not set.
 
-        # `_drop_inert_diffs` after the diff, not `filter_inert` before it: a hold's
-        # identity is `snap:hold:<name>`, which no `SnapItem` carries (its own id is
-        # `snap:<name>`), so a recorded hold decision can only be matched on the ItemDiff.
-        diffs = self._drop_inert_diffs(
-            _diff_snap_items(source_items, target_items, self.machines), source_decisions, target_decisions
+        The hold is the one validate() read: by now the option carries the run's own pause.
+        """
+        command = "sudo snap get -d system refresh"
+        if host is Host.SOURCE:
+            result = await self.source.run_command(command)
+        else:
+            result = await self.target.run_command(command, login_shell=False)
+        if not result.success and _OPTION_UNSET_MARKER in result.stderr:
+            settings: dict[str, Any] = {}
+        else:
+            require_answer(command, result, self._machine(host))
+            section = json.loads(result.stdout).get("refresh", {}) if result.stdout.strip() else {}
+            settings = {key: value for key, value in section.items() if value not in (None, "")}
+        settings.pop(_HOLD_SETTING, None)
+        if (hold := self._standing_holds.get(host)) is not None:
+            settings[_HOLD_SETTING] = hold
+        return settings
+
+    def _machine(self, host: Host) -> str:
+        return self.machines.source if host is Host.SOURCE else self.machines.target
+
+    @override
+    def _build_review_groups(self, diffs: Sequence[ItemDiff]) -> tuple[ReviewGroup, ...]:
+        """The base groups, with the downgrades taken out of the align screen onto one of
+        their own (`PKG-FR-SNAP-DOWNGRADE-SHOWN`): "align" is true of both directions and
+        tells the user nothing about which snaps lose a newer version. Same answers and same
+        defaults — only what the screen says differs.
+        """
+        downgrades = {
+            diff.item_id
+            for diff in diffs
+            if _is_downgrade(self._source_items_by_id.get(diff.item_id), self._target_items_by_id.get(diff.item_id))
+        }
+        groups: list[ReviewGroup] = []
+        for group in super()._build_review_groups(diffs):
+            down = tuple(entry for entry in group.entries if entry.item_id in downgrades)
+            rest = tuple(entry for entry in group.entries if entry.item_id not in downgrades)
+            if rest:
+                groups.append(replace(group, entries=rest))
+            if down:
+                groups.append(
+                    replace(
+                        group,
+                        title=change_title("downgrade", self.item_noun_plural, self.machines.target),
+                        entries=tuple(replace(entry, action_label="downgrade") for entry in down),
+                    )
+                )
+        return tuple(groups)
+
+    @override
+    async def execute(self) -> None:
+        """Offer the refresh, then run the inherited plan -> review -> apply on what is left.
+
+        Outside `plan()`, which is read-only by contract.
+        """
+        await self._offer_refresh()
+        await super().execute()
+
+    async def _offer_refresh(self) -> None:
+        """Where a refresh could settle a revision difference, ask whether to refresh first
+        (`PKG-FR-SNAP-REFRESH-OFFER`).
+
+        Only snaps BOTH machines have are refreshed: one only the target has may be removed
+        by the review that follows, and one only the source has is installed at the source's
+        revision either way. A snap held on either machine is left out, because naming a snap
+        to `snap refresh` overrides its hold. The machine-wide hold needs no such care — it
+        stops automatic refreshes only.
+        """
+        source_items, target_items = await self._comparable_items(*await self._load_live_decisions())
+        target_by_name = {item.name: item for item in target_items}
+        pairs = [
+            (item, target_by_name[item.name])
+            for item in source_items
+            if item.name in target_by_name and not item.held and not target_by_name[item.name].held
+        ]
+        # Two channels serve two revisions however fresh both machines are, so a difference
+        # across channels is no reason to ask.
+        differing = [(s, t) for s, t in pairs if s.channel == t.channel and s.revision != t.revision]
+        if not differing:
+            return
+
+        names = [s.name for s, _ in pairs]
+        both = f"{self.machines.source} and {self.machines.target}"
+        if self.context.dry_run:
+            self._log(
+                LogLevel.INFO,
+                f"[dry-run] A real run would first offer to refresh {counted(len(names), 'snap', 'snaps')} on {both}",
+                host=Host.SOURCE,
+            )
+            return
+
+        assert self.context.reviewer is not None, (
+            "snap sync has no reviewer; the orchestrator must inject one through JobContext.reviewer before execute()."
         )
-        groups = self._build_review_groups(diffs)
-        return PackagePlan(manager=self.manager_id, diffs=diffs, groups=groups)
+        if await self.context.reviewer.ask_gate(
+            title=f"Refresh snaps on {both} first?",
+            message=self._refresh_offer(differing, len(names)),
+            proceed_label="Refresh on both machines now, then compare again",
+            stop_label="Do not refresh — continue with the versions both machines have now",
+        ):
+            await self._refresh_both(names)
+
+    def _refresh_offer(self, differing: Sequence[tuple[SnapItem, SnapItem]], refreshed: int) -> str:
+        directions = Counter(_is_downgrade(source, target) for source, target in differing)
+        target = self.machines.target
+        lines = [f"Without a refresh, aligning {target} with {self.machines.source} means:"]
+        for down, verb in ((True, "downgrade"), (False, "upgrade")):
+            if directions[down]:
+                affected = ", ".join(s.name for s, t in differing if _is_downgrade(s, t) is down)
+                lines.append(f"  {verb} {counted(directions[down], 'snap', 'snaps')} on {target}: {affected}")
+        lines.append("")
+        lines.append(
+            f"A refresh updates {counted(refreshed, 'snap', 'snaps')} on both machines to the newest version. "
+            "Whatever still differs afterwards is offered for review."
+        )
+        return "\n".join(lines)
+
+    async def _refresh_both(self, names: Iterable[str]) -> None:
+        """Refresh `names` on both machines at once and wait for both.
+
+        A refresh that fails is a warning, never the job's failure: it only narrows the
+        differences, and the review that follows works from whatever each machine ended on.
+        """
+        self._report_progress(ProgressUpdate(percent=0, item="refreshing on both machines"))
+        command = f"sudo snap refresh {' '.join(shlex.quote(name) for name in names)}"
+        hosts = (Host.SOURCE, Host.TARGET)
+        for host in hosts:
+            self._log(LogLevel.INFO, "Refreshing snaps", host=host)
+        # `return_exceptions` so that one side raising (an abort at a confirmation prompt, a
+        # lost connection) does not leave the other's refresh running unwatched.
+        results = await asyncio.gather(
+            self.source.run_command(command, mutates="refresh snaps to their newest version"),
+            self.target.run_command(command, login_shell=False, mutates="refresh snaps to their newest version"),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        for host, result in zip(hosts, results, strict=True):
+            assert isinstance(result, CommandResult)
+            if not result.success:
+                self._log(
+                    LogLevel.WARNING,
+                    f"Refreshing snaps did not complete: {result.stderr.strip()}",
+                    host=host,
+                )
 
     @override
     async def converge(self, diff: ItemDiff) -> CommandResult:
@@ -519,6 +764,8 @@ class SnapSyncJob(PackageSyncJob):
         snap removal. This test MUST precede the action-based dispatch below, because
         `snap:hold:` also matches the plain `snap:` prefix.
         """
+        if diff.item_id.startswith(_REFRESH_SETTING_ID_PREFIX):
+            return await self._converge_refresh_setting(diff.item_id.removeprefix(_REFRESH_SETTING_ID_PREFIX))
         if diff.item_id.startswith(_SNAP_HOLD_ID_PREFIX):
             return await self._converge_hold(diff)
 
@@ -663,6 +910,35 @@ class SnapSyncJob(PackageSyncJob):
             mutates=f"{verb} snap {raw_name}",
         )
 
+    async def _converge_refresh_setting(self, key: str) -> CommandResult:
+        """Give the target the source's value for one `refresh.*` option, or unset it.
+
+        The hold is handed to the orchestrator instead of written: its pause occupies the
+        option until the run ends, and lifting it here would let snapd move a revision before
+        `folder_sync` has mirrored that revision's data.
+        """
+        value = self._source_refresh_settings.get(key)
+        if key == _HOLD_SETTING:
+            assert self.context.adopt_target_snap_hold is not None, (
+                "snap sync cannot replicate refresh.hold; the orchestrator must inject "
+                "JobContext.adopt_target_snap_hold before execute()."
+            )
+            self.context.adopt_target_snap_hold(value)
+            return CommandResult(exit_code=0, stdout="", stderr="")
+        option = f"refresh.{key}"
+        if value is None:
+            # `<option>!` is snapd's own spelling for unsetting one.
+            return await self.target.run_command(
+                f"sudo snap set system {shlex.quote(f'{option}!')}",
+                login_shell=False,
+                mutates=f"unset snapd setting {option}",
+            )
+        return await self.target.run_command(
+            f"sudo snap set system {shlex.quote(f'{option}={_setting_text(value)}')}",
+            login_shell=False,
+            mutates=f"set snapd setting {option}",
+        )
+
     def _install_was_declined(self, name: str) -> bool:
         """Whether this run offered to install `name` and the user did not approve it.
 
@@ -680,10 +956,21 @@ class SnapSyncJob(PackageSyncJob):
             for diff in self._accepted_plan.diffs
         )
 
+    def _keep_standing_hold(self, host: Host, result: CommandResult) -> None:
+        if not result.success and _OPTION_UNSET_MARKER not in result.stderr:
+            self._log(
+                LogLevel.WARNING,
+                f"snapd's refresh.hold could not be read, so it is not synced: {result.stderr.strip()}",
+                host=host,
+            )
+            return
+        self._standing_holds[host] = result.stdout.strip() or None
+        self._log(LogLevel.FULL, f"snap refresh.hold: {self._standing_holds[host] or '(none)'}", host=host)
+
     @override
     async def validate(self) -> list[ValidationError]:
         """`snap version` on both ends, passwordless `sudo --non-interactive true` on the TARGET,
-        and a read-only informational hold check on both ends (never acted on — module docstring).
+        and a read of each machine's own `refresh.hold`, kept for `plan()` to replicate.
         Sequential checks appending to `errors`, matching `AptSyncJob.validate()`'s shape.
 
         The target's grant is this job's own: `snap install/refresh/remove` is what converges an
@@ -713,17 +1000,16 @@ class SnapSyncJob(PackageSyncJob):
                 )
             )
 
-        # Read-only informational context (RESEARCH Pitfall 1): NEVER `snap refresh
-        # --hold` with no arguments to check this — that form mutates. A pre-existing
-        # hold is not itself an error here; it only explains why a revision might not
-        # converge, so it is logged, never appended to `errors`.
+        # Here rather than in plan(), because the run's pause overwrites the option before any
+        # job executes. NEVER `snap refresh --hold` with no arguments to check this — that
+        # form mutates (RESEARCH Pitfall 1). A pre-existing hold is not an error.
         # Under sudo: snapd admin-gates READING snap config (`io.snapcraft.snapd.manage-
         # configuration`, `auth_admin_keep`), so unprivileged this does not report "no hold",
         # it fails with "access denied" and the line below would say `(none)` unconditionally.
         source_hold = await self.source.run_command("sudo snap get system refresh.hold")
-        self._log(LogLevel.FULL, f"snap refresh.hold: {source_hold.stdout.strip() or '(none)'}", host=Host.SOURCE)
+        self._keep_standing_hold(Host.SOURCE, source_hold)
         target_hold = await self.target.run_command("sudo snap get system refresh.hold", login_shell=False)
-        self._log(LogLevel.FULL, f"snap refresh.hold: {target_hold.stdout.strip() or '(none)'}", host=Host.TARGET)
+        self._keep_standing_hold(Host.TARGET, target_hold)
 
         return errors
 
@@ -734,7 +1020,7 @@ class SnapSyncJob(PackageSyncJob):
         return FirstSyncScope(
             job_name=cls.name,
             job_display_name=cls.display_name,
-            scope_items=["installed snaps (name, channel, revision)"],
+            scope_items=["installed snaps (name, channel, revision)", "snapd's automatic-refresh settings"],
             mechanism="snap install/refresh/remove per item, after review",
         )
 

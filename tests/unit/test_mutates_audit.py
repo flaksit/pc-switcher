@@ -268,8 +268,10 @@ _READ_ONLY_CALLS: dict[str, int] = {
     # `snap version` on each machine, the sudo precondition on the target (the source's grant
     # belongs to the run's auto-refresh pause and is probed there), then
     # `sudo snap get system refresh.hold` on each — the prior auto-refresh policy, captured
-    # so the restore can write it back.
+    # before the run's pause overwrites it.
     "jobs/snap_sync.py::SnapSyncJob.validate::run_command": 5,
+    # `sudo snap get -d system refresh`, one branch per machine: the settings to compare.
+    "jobs/snap_sync.py::SnapSyncJob._refresh_settings::run_command": 2,
     "jobs/vscode_state_sync.py::VscodeStateSyncJob.validate::run_command": 1,
     "jobs/vscode_state_sync.py::VscodeStateSyncJob.execute::run_command": 1,
     "orchestrator.py::Orchestrator._resolve_target_canonical_hostname::run_command": 1,
@@ -491,7 +493,7 @@ _PACKAGE_SYNC_MODULES = frozenset(
     }
 )
 
-# `PKG-FR-SOURCE-INTENT`: the writes a sync makes on the source are exactly five, each
+# `PKG-FR-SOURCE-INTENT`: the writes a sync makes on the source are exactly six, each
 # required by an article of its own. The value is that article and why the write exists.
 _SOURCE_WRITES: dict[str, str] = {
     # Written through whichever machine holds the item, which is the source whenever the
@@ -522,6 +524,10 @@ _SOURCE_WRITES: dict[str, str] = {
     # state is untouched. Declared because writing anything at all is not read-only.
     "jobs/apt_sync/job.py::AptSyncJob.validate::run_command": (
         "PKG-FR-APT-REPO-HEALTH — the throwaway repository check, which both machines take"
+    ),
+    # The one write that changes the source's software, and only on the user's yes in this run.
+    "jobs/snap_sync.py::SnapSyncJob._refresh_both::run_command": (
+        "PKG-FR-SNAP-REFRESH-OFFER — the snap refresh the user approved, on both machines"
     ),
 }
 
@@ -643,7 +649,7 @@ class TestSourceWrites:
         """J149 — a new write through a handle that is not the target's lands here.
 
         Its author must either route it through the target, or name it — and naming a new
-        one inside a package job means adding a fifth entry to `_SOURCE_WRITES`, which the
+        one inside a package job means adding an entry to `_SOURCE_WRITES`, which the
         test below refuses.
         """
         gated = _collect_gated()
@@ -669,10 +675,10 @@ class TestSourceWrites:
 
         assert not problems, "source-write audit failed:\n\n" + "\n\n".join(problems)
 
-    def test_a_package_sync_writes_exactly_five_things_on_the_source(self) -> None:
+    def test_a_package_sync_writes_exactly_six_things_on_the_source(self) -> None:
         """J149 — the requirement itself, spelled out here as well as in the table so that neither
         can be changed alone: the mark, the snippet, the refresh pause, the apt-timer pause, the
-        throwaway repository check.
+        throwaway repository check, the approved snap refresh.
         """
         assert set(_SOURCE_WRITES) == {
             "jobs/packages/state.py::DecisionFile._write::run_command",
@@ -680,6 +686,7 @@ class TestSourceWrites:
             "orchestrator.py::Orchestrator._run_snap_hold_command::run_command",
             "orchestrator.py::Orchestrator._run_apt_timer_command::run_command",
             "jobs/apt_sync/job.py::AptSyncJob.validate::run_command",
+            "jobs/snap_sync.py::SnapSyncJob._refresh_both::run_command",
         }
 
 
