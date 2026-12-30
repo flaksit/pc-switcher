@@ -288,7 +288,7 @@ Integration tests are expensive (they use cloud VMs), so they don't run on every
 | Non-draft PR to `main`, relevant files changed | **Runs**, topic-scoped to the areas the PR touches |
 | Any other label added to a PR | **Skipped** (the `labeled` trigger exists only for `ci: full`) |
 | `ci: full` label present | **Runs the full suite**, and adding the label triggers a run |
-| Nightly schedule on `main` | **Runs the full suite**, unless `main` is unchanged since the previous nightly |
+| Nightly schedule on `main` | **Runs the full suite**, unless `main` is unchanged since the last successful nightly |
 | `workflow_dispatch` | **Runs the full suite** |
 
 Documentation-only changes are filtered out by path before any of this.
