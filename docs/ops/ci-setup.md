@@ -50,7 +50,7 @@ If no relevant files changed, the `CI Status` check reports success with "skippe
 PRs targeting any branch other than `main` never trigger this workflow — a stacked PR based on another branch gets no integration coverage.
 
 **Jobs**:
-1. **check-changes**: Decides whether the run is needed. On a PR, from the path filter; on a schedule, skipped when `main` is unchanged since the previous nightly; otherwise always true.
+1. **check-changes**: Decides whether the run is needed. On a PR, from the path filter; on a schedule, skipped when `main` is unchanged since the last successful nightly; otherwise always true.
 2. **wait-for-ci**: Blocks on CI's `CI Status` check (lint + unit tests) for the PR head commit, so integration never starts on a red build. Uses `lewagon/wait-on-check-action`; there is no native cross-workflow `needs:` because lint/unit run in `ci.yml` on `push`.
 3. **integration**: Provisions if needed, then runs the tests. Needs `wait-for-ci`.
 4. **status**: Always runs and reports final status (this is the required check)
@@ -79,9 +79,11 @@ PRs targeting any branch other than `main` never trigger this workflow — a sta
 | -------- | ------- | ------- |
 | `claude.yml` | @claude mentions in issues, comments and reviews | AI assistant |
 | `pr-requires-issue-closing.yml` | PR opened/edited/synchronize/reopened/ready_for_review | Enforce that issues are closed via PR description/title |
-| `vm-updates.yml` | Daily at 02:00 UTC, plus `workflow_dispatch` | Upgrade test VMs and retake the baseline snapshots |
+| `vm-updates.yml` | Daily at 02:00 UTC, plus `workflow_dispatch` | Upgrade test VMs and retake the baseline snapshots; prune held integration runs |
 
 The VM Updates workflow runs daily to incorporate security updates into the baseline snapshots within a reasonable delay.
+
+Its separate `prune-held-runs` job deletes `Integration Tests` runs on `main` that GitHub holds as `action_required`, except the newest one, which stays as the sign that runs are being held.
 
 ## Branch Protection Rules (main)
 

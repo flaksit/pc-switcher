@@ -48,12 +48,13 @@ jobs:
               echo "should-run=${{ steps.filter.outputs.integration }}" >> $GITHUB_OUTPUT
               ;;
             schedule)
-              # A nightly on an unchanged main would re-test what the previous
-              # nightly already covered — skip it and save the VM cycle.
-              last=$(gh api "repos/${{ github.repository }}/actions/workflows/integration-tests.yml/runs?event=schedule&per_page=5" \
-                --jq '[.workflow_runs[] | select(.id != ${{ github.run_id }})][0].head_sha // empty')
+              # A nightly on an unchanged main would re-test what the last
+              # successful nightly covered — skip it and save the VM cycle. Only
+              # successful runs count: a held or failed one proves nothing.
+              last=$(gh api "repos/${{ github.repository }}/actions/workflows/integration-tests.yml/runs?event=schedule&status=success&per_page=1" \
+                --jq '.workflow_runs[0].head_sha // empty')
               if [[ -n "$last" && "$last" == "${{ github.sha }}" ]]; then
-                echo "main unchanged since the previous nightly ($last); skipping"
+                echo "main unchanged since the last successful nightly ($last); skipping"
                 echo "should-run=false" >> $GITHUB_OUTPUT
               else
                 echo "should-run=true" >> $GITHUB_OUTPUT
